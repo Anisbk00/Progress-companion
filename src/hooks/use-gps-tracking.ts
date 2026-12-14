@@ -146,16 +146,8 @@ export function useGPSTracking(
   // Incomplete session for recovery (GPS-002 fix)
   const [incompleteSession, setIncompleteSession] = useState<OfflineWorkout | null>(null);
   
-  // GPS-RC-1: ref-based guard for initial point (avoids stale closure over newSession)
-  const hasInitialPointRef = useRef(false);
-  
-  // GPS-FIX: Gate initial points by accuracy — reject only terrible cell-tower positions (>500m) as first point
-  // The first accepted position sets the Kalman filter reference point.
-  // After 8 seconds, accept any available fix to show the dot quickly.
-  const MAX_INITIAL_ACCURACY = 500; // meters — only reject truly bad fixes (>500m)
-  const INITIAL_FIX_TIMEOUT = 8000; // ms — show dot after 8s max
-  const initialFixStartRef = useRef<number>(0);
-  
+  const sessionDistanceOffset = useRef(0);
+
   // ═══════════════════════════════════════════════════════════════
   // Permission Check (GPS-003 fix: cleanup listener)
   // ═══════════════════════════════════════════════════════════════
@@ -250,15 +242,14 @@ export function useGPSTracking(
   // ═══════════════════════════════════════════════════════════════
   
   useEffect(() => {
+    if (isTracking && !isPaused && !document.hidden) void requestWakeLock();
+    else void releaseWakeLock();
     const handleVisibilityChange = async () => {
       if (document.visibilityState === 'visible') {
         // Foreground: Re-acquire wake lock and check for GPS stalls
         if (isTracking && !isPaused) {
           await requestWakeLock();
           
-          // Reset the GPS update timestamp when coming back to foreground
-          // This prevents false "GPS signal lost" errors after backgrounding
-          lastGpsUpdateRef.current = Date.now();
         }
       } else {
         // Background: Release wake lock to save battery
@@ -272,27 +263,6 @@ export function useGPSTracking(
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [isTracking, isPaused, requestWakeLock, releaseWakeLock]);
-  
-  // ═══════════════════════════════════════════════════════════════
-  // GPS Watchdog Timer (GPS-006 fix: detect GPS stalls)
-  // ═══════════════════════════════════════════════════════════════
-  
-  useEffect(() => {
-    if (isTracking && !isPaused) {
-      gpsWatchdogRef.current = setInterval(() => {
-        const timeSinceLastUpdate = Date.now() - lastGpsUpdateRef.current;
-        if (timeSinceLastUpdate > 30000) {
-          setGpsError('GPS signal lost. Trying to reconnect...');
-        }
-      }, 10000);
-      
-      return () => {
-        if (gpsWatchdogRef.current) {
-          clearInterval(gpsWatchdogRef.current);
-        }
-      };
-    }
-  }, [isTracking, isPaused]);
   
   // ═══════════════════════════════════════════════════════════════
   // Session Recovery (GPS-002 fix: recover incomplete workouts)
@@ -337,34 +307,15 @@ export function useGPSTracking(
   const handlePosition = useCallback((position: GeolocationPosition) => {
     // Use refs instead of closure values to avoid stale closure from watchPosition
     const currentSession = sessionRef.current;
-    if (!currentSession || isPausedRef.current) return;
+    if (!currentSession || currentSession.status !== 'active' || isPausedRef.current) return;
     
-    // GPS-FIX: Reject first point if accuracy is too low (cell tower position).
-    // The first accepted GPS point sets the Kalman filter's reference origin.
-    // A bad reference point (e.g., 2km off) permanently offsets ALL subsequent positions.
-    // After INITIAL_FIX_TIMEOUT, accept any fix to prevent empty map.
-    if (!hasInitialPointRef.current) {
-      const accuracy = position.coords.accuracy;
-      // Check if we've waited long enough — accept whatever we have
-      const timeWaiting = initialFixStartRef.current ? (Date.now() - initialFixStartRef.current) : 0;
-      const forceAccept = timeWaiting > INITIAL_FIX_TIMEOUT;
-      
-      if (accuracy != null && accuracy > MAX_INITIAL_ACCURACY && !forceAccept) {
-        // Skip this low-accuracy point — wait for a better GPS fix
-        return;
-      }
-      
-      // Mark immediately to prevent race condition — next GPS reading won't re-check
-      hasInitialPointRef.current = true;
+    const accuracy = position.coords.accuracy;
+    if (!Number.isFinite(accuracy) || accuracy <= 0 || accuracy > 50 ||
+        Date.now() - position.timestamp > 15000) {
+      setGpsError('Waiting for precise GPS. Enable precise location and move outdoors.');
+      return;
     }
-    
-    // Update last GPS update time for watchdog (GPS-006 fix)
-    lastGpsUpdateRef.current = Date.now();
-    setGpsError(null); // Clear any previous GPS error
-    
-    // Reset timeout counter on successful position
-    consecutiveTimeoutsRef.current = 0;
-    
+
     // Create GPS reading for fusion engine
     const gpsReading: GPSReading = {
       lat: position.coords.latitude,
@@ -382,82 +333,90 @@ export function useGPSTracking(
     const engine = fusionEngineRef.current;
     if (engine) {
       const fused = engine.processGPS(gpsReading);
-      if (fused) {
-        setFusedState(fused);
-        
-        // Save position for instant map display on next app load
-        saveLastKnownPosition(fused.lat, fused.lon, position.coords.accuracy);
-        
-        // Only add point if fusion accepted it (not an outlier)
-        if (!fused.isPredicted) {
-          // Auto-pause detection (using fused speed) — check BEFORE accumulating distance
-          // to prevent the engine's internal distance from drifting ahead of session points.
-          if (currentConfig.autoPause && fused.speed < 0.3 && currentSession.points.length > 5) {
-            return;
-          }
-          
-          const point: GPSPoint = {
-            lat: fused.lat,
-            lon: fused.lon,
-            altitude: fused.altitude,
-            timestamp: fused.timestamp,
-            accuracy: position.coords.accuracy,
-            speed: fused.speed,
-            heading: fused.heading,
-          };
-          
-          // Get distance from fusion engine
-          const totalDistance = engine.getTotalDistance();
-          
-          // Update session with fused point
-          setSession(prev => {
-            if (!prev) return prev;
-            
-            const newPoints = [...prev.points, point];
-            point.distance = totalDistance;
-            
-            // Auto-lap detection
-            let newLaps = [...prev.laps];
-            if (currentConfig.autoLap && totalDistance - distanceAtLastLapRef.current >= currentConfig.autoLapDistance) {
-              const lapStartDistance = distanceAtLastLapRef.current;
-              const lapEndDistance = totalDistance;
-              const lapDistance = lapEndDistance - lapStartDistance;
-              
-              const lapStartPoint = prev.points.find(p => (p.distance || 0) >= lapStartDistance);
-              const lapDuration = lapStartPoint 
-                ? (point.timestamp - lapStartPoint.timestamp) / 1000 
-                : 0;
-              
-              newLaps.push({
-                lapNumber: newLaps.length + 1,
-                startTime: lapStartPoint?.timestamp || Date.now(),
-                endTime: point.timestamp,
-                distance: lapDistance,
-                duration: lapDuration,
-                movingTime: lapDuration,
-                avgPace: lapDuration > 0 ? (lapDistance / 1000) / (lapDuration / 3600) / 60 : null,
-                avgHeartRate: null,
-                elevationGain: 0,
-                isAutoLap: true,
-                trigger: 'distance',
-              });
-              
-              distanceAtLastLapRef.current = totalDistance;
-              capVibrate('light').catch(() => {});
-            }
-            
-            return {
-              ...prev,
-              points: newPoints,
-              laps: newLaps,
-              totalDistance,
-              totalDuration: (Date.now() - prev.startedAt) / 1000,
-            };
-          });
-          
-          lastPointRef.current = point;
-          hasInitialPointRef.current = true; // GPS-RC-1
+      if (!fused) {
+        const previous = engine.getCurrentState();
+        if (previous && gpsReading.timestamp > previous.timestamp)
+          setGpsError('Checking GPS position…');
+        return;
+      }
+      lastGpsUpdateRef.current = Date.now();
+      consecutiveTimeoutsRef.current = 0;
+      setGpsError(null);
+      setFusedState(fused);
+
+      // Save position for instant map display on next app load
+      saveLastKnownPosition(fused.lat, fused.lon, position.coords.accuracy);
+
+      // Only add point if fusion accepted it (not an outlier)
+      if (!fused.isPredicted) {
+        // Auto-pause detection (using fused speed) — check BEFORE accumulating distance
+        // to prevent the engine's internal distance from drifting ahead of session points.
+        if (!fused.segmentStart && currentConfig.autoPause && fused.speed < 0.3 && currentSession.points.length > 5) {
+          return;
         }
+
+        const point: GPSPoint = {
+          segmentStart: fused.segmentStart,
+          lat: fused.lat,
+          lon: fused.lon,
+          altitude: fused.altitude,
+          timestamp: fused.timestamp,
+          accuracy: position.coords.accuracy,
+          speed: fused.speed,
+          heading: fused.heading,
+        };
+
+        // Get distance from fusion engine
+        const totalDistance = sessionDistanceOffset.current + engine.getTotalDistance();
+
+        // Update session with fused point
+        setSession(prev => {
+          if (!prev) return prev;
+
+          const replaceStart = point.segmentStart && prev.points.length === 1;
+          const newPoints = replaceStart ? [point] : [...prev.points, point];
+          point.distance = totalDistance;
+
+          // Auto-lap detection
+          let newLaps = [...prev.laps];
+          if (currentConfig.autoLap && totalDistance - distanceAtLastLapRef.current >= currentConfig.autoLapDistance) {
+            const lapStartDistance = distanceAtLastLapRef.current;
+            const lapEndDistance = totalDistance;
+            const lapDistance = lapEndDistance - lapStartDistance;
+
+            const lapStartPoint = prev.points.find(p => (p.distance || 0) >= lapStartDistance);
+            const lapDuration = lapStartPoint
+              ? (point.timestamp - lapStartPoint.timestamp) / 1000
+              : 0;
+
+            newLaps.push({
+              lapNumber: newLaps.length + 1,
+              startTime: lapStartPoint?.timestamp || Date.now(),
+              endTime: point.timestamp,
+              distance: lapDistance,
+              duration: lapDuration,
+              movingTime: lapDuration,
+              avgPace: lapDuration > 0 ? (lapDistance / 1000) / (lapDuration / 3600) / 60 : null,
+              avgHeartRate: null,
+              elevationGain: 0,
+              isAutoLap: true,
+              trigger: 'distance',
+            });
+
+            distanceAtLastLapRef.current = totalDistance;
+            capVibrate('light').catch(() => {});
+          }
+
+          return {
+            ...prev,
+            points: newPoints,
+            laps: newLaps,
+            totalDistance,
+            totalDuration: (Date.now() - prev.startedAt) / 1000,
+          };
+        });
+
+        lastPointRef.current = point;
       }
     } else {
       // Fallback: No fusion engine (shouldn't happen)
@@ -504,7 +463,6 @@ export function useGPSTracking(
       });
       
       lastPointRef.current = point;
-      hasInitialPointRef.current = true; // GPS-RC-1
     }
     
     // Persist to offline storage every 30 seconds
@@ -550,6 +508,38 @@ export function useGPSTracking(
   }, []);
   
   // ═══════════════════════════════════════════════════════════════
+  // Ask for a fresh fix when the watch stalls or the app returns to the foreground.
+  useEffect(() => {
+    if (!isTracking || isPaused || permissionStatus === 'denied') return;
+    let cancelled = false;
+    let pending = false;
+    const refresh = async () => {
+      if (pending || document.hidden || Date.now() - lastGpsUpdateRef.current < 12000) return;
+      pending = true;
+      setGpsError('Refreshing GPS position…');
+      const options = { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 };
+      try {
+        const position = capWatchIdRef.current !== null
+          ? await (await import('@capacitor/geolocation')).Geolocation.getCurrentPosition(options)
+          : await new Promise<GeolocationPosition>((resolve, reject) =>
+              navigator.geolocation.getCurrentPosition(resolve, reject, options));
+        if (!cancelled) handlePosition(position as GeolocationPosition);
+      } catch {
+        if (!cancelled && Date.now() - lastGpsUpdateRef.current >= 12000)
+          setGpsError('GPS unavailable. Check precise location and device location settings.');
+      } finally {
+        pending = false;
+      }
+    };
+    gpsWatchdogRef.current = setInterval(refresh, 6000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      cancelled = true;
+      if (gpsWatchdogRef.current) clearInterval(gpsWatchdogRef.current);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [isTracking, isPaused, permissionStatus, handlePosition]);
+
   // Resume Incomplete Session (defined after handlePosition/handleError)
   // ═══════════════════════════════════════════════════════════════
   
@@ -585,12 +575,14 @@ export function useGPSTracking(
       avgCadence: incompleteSession.avgCadence,
     };
     
+    sessionDistanceOffset.current = resumedSession.totalDistance;
+    sessionRef.current = resumedSession;
+    isPausedRef.current = false;
+    setFusedState(null);
     setSession(resumedSession);
     setIsTracking(true);
     setIncompleteSession(null);
     setGpsError(null);
-    initialFixStartRef.current = Date.now(); // GPS-FIX: start timeout for initial fix
-    hasInitialPointRef.current = false; // Reset so resume waits for real GPS point
     
     // ── Capacitor native path ──────────────────────────────
     if (isNative) {
@@ -603,12 +595,12 @@ export function useGPSTracking(
               enableHighAccuracy: true,
               timeout: 30000, // 30 seconds for GPS acquisition (mobile)
               maximumAge: 0,
+              interval: 1000,
               minimumUpdateInterval: 1000,
             },
             (position, err) => {
               if (err) {
-                if (err.code !== 3) { // Not timeout
-                }
+                setGpsError('GPS unavailable. Check precise location and device location settings.');
                 return;
               }
               if (position) {
@@ -650,8 +642,6 @@ export function useGPSTracking(
       );
     }
     
-    // Request wake lock
-    await requestWakeLock();
     
     // Haptic feedback
     capVibrate('medium').catch(() => {});
@@ -855,9 +845,7 @@ export function useGPSTracking(
     resetGPSFusionEngine();
     fusionEngineRef.current = getGPSFusionEngine();
     
-    // NOTE: We do NOT call startInterpolation here anymore.
-    // The map component pulls interpolated state directly via getInterpolatedState()
-    // This avoids 60fps setState calls which cause React overhead.
+
     
     // Create session IMMEDIATELY - don't wait for GPS
     const newSession: TrackingSession = {
@@ -880,12 +868,14 @@ export function useGPSTracking(
       avgCadence: null,
     };
     
+    sessionDistanceOffset.current = newSession.totalDistance;
+    sessionRef.current = newSession;
+    isPausedRef.current = false;
+    setFusedState(null);
     setSession(newSession);
     setIsTracking(true);
     setIsPaused(false);
     distanceAtLastLapRef.current = 0;
-    hasInitialPointRef.current = false; // GPS-RC-1: reset for new session
-    initialFixStartRef.current = Date.now(); // GPS-FIX: start timeout for initial fix
     
     // Haptic feedback immediately
     capVibrate('medium').catch(() => {});
@@ -893,8 +883,6 @@ export function useGPSTracking(
     // Update config activity type
     setConfig(prev => ({ ...prev, activityType }) as any);
     
-    // Request wake lock
-    await requestWakeLock();
     
     // Start IMU listeners for sensor fusion
     startIMUListeners();
@@ -917,15 +905,12 @@ export function useGPSTracking(
             enableHighAccuracy: true, // Always high accuracy for fusion
             timeout: 30000, // 30 seconds for GPS acquisition (mobile)
             maximumAge: 0, // Always get fresh data
+            interval: 1000,
             minimumUpdateInterval: 1000, // Update every second
           },
           (position, err) => {
             if (err) {
-              // Don't treat timeout as hard error - will retry
-              if (err.code === 3) { // TIMEOUT
-                // Will retry automatically
-              } else {
-              }
+              setGpsError('GPS unavailable. Check precise location and device location settings.');
               return;
             }
             if (position) {
@@ -1041,24 +1026,9 @@ export function useGPSTracking(
       watchIdRef.current = null;
     }
     
-    // Get trajectory from fusion engine (smoothed)
-    let finalPoints = currentSession.points;
-    if (fusionEngineRef.current) {
-      const trajectory = fusionEngineRef.current.getTrajectory();
-      if (trajectory.length > 0) {
-        finalPoints = trajectory.map(t => ({
-          lat: t.lat,
-          lon: t.lon,
-          altitude: t.altitude,
-          timestamp: t.timestamp,
-          speed: t.speed,
-          heading: t.heading,
-          distance: t.distance,
-          accuracy: null,
-        }));
-      }
-    }
-    
+    // The engine history is a rolling 100-fix buffer, not the entire run.
+    const finalPoints = currentSession.points;
+
     // Final metrics calculation
     const finalMetrics = calculateAllMetrics(finalPoints, userWeight, userMaxHR, currentSession.activityType);
     
@@ -1203,8 +1173,9 @@ export function useGPSTracking(
       stopIMUListeners();
       // Clear Capacitor GPS watcher (mobile)
       if (capWatchIdRef.current !== null) {
+        const id = capWatchIdRef.current;
         import('@capacitor/geolocation').then(({ Geolocation }) => {
-          Geolocation.clearWatch({ id: capWatchIdRef.current! });
+          Geolocation.clearWatch({ id });
         }).catch(() => {});
         capWatchIdRef.current = null;
       }

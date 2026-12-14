@@ -12,6 +12,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 export interface GPSPoint {
+  segmentStart?: boolean;
   lat: number;
   lon: number;
   altitude?: number | null;
@@ -241,6 +242,7 @@ export function smoothPace(points: GPSPoint[], windowSize: number = 5): number |
   for (let i = 1; i < recentPoints.length; i++) {
     const prev = recentPoints[i - 1];
     const curr = recentPoints[i];
+    if (curr.segmentStart) continue;
     
     const dist = distanceWithElevation(
       prev.lat, prev.lon, prev.altitude,
@@ -277,6 +279,7 @@ export function calculateElevationChanges(
   let lastElevation: number | null = null;
   
   for (const point of points) {
+    if (point.segmentStart) lastElevation = null;
     if (point.altitude == null) continue;
     
     if (lastElevation === null) {
@@ -407,6 +410,7 @@ export function shouldAutoPause(
   for (let i = 1; i < recentTimePoints.length; i++) {
     const prev = recentTimePoints[i - 1];
     const curr = recentTimePoints[i];
+    if (curr.segmentStart) continue;
     totalDistance += haversineDistance(prev.lat, prev.lon, curr.lat, curr.lon);
   }
   
@@ -427,6 +431,7 @@ export function calculateMovingTime(
   for (let i = 1; i < points.length; i++) {
     const prev = points[i - 1];
     const curr = points[i];
+    if (curr.segmentStart) continue;
     
     const timeDiff = (curr.timestamp - prev.timestamp) / 1000; // seconds
     
@@ -615,6 +620,7 @@ export function calculateTotalDistance(points: GPSPoint[]): number {
   for (let i = 1; i < points.length; i++) {
     const prev = points[i - 1];
     const curr = points[i];
+    if (curr.segmentStart) continue;
     distance += distanceWithElevation(
       prev.lat, prev.lon, prev.altitude,
       curr.lat, curr.lon, curr.altitude
@@ -681,7 +687,7 @@ export function calculateAllMetrics(
     const prev = points[points.length - 2];
     const dist = haversineDistance(prev.lat, prev.lon, last.lat, last.lon);
     const time = (last.timestamp - prev.timestamp) / 1000;
-    if (time > 0) currentSpeed = dist / time;
+    if (!last.segmentStart && time > 0) currentSpeed = dist / time;
   }
   
   // Average heart rate (needed for calorie HR correction)
@@ -721,6 +727,7 @@ export function calculateAllMetrics(
     
     for (let i = points.length - 1; i > 0; i--) {
       const curr = points[i];
+      if (curr.segmentStart) continue;
       const prev = points[i - 1];
       distFromEnd += haversineDistance(prev.lat, prev.lon, curr.lat, curr.lon);
       

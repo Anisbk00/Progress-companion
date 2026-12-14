@@ -54,3 +54,51 @@ test('stationary fixes and an isolated impossible jump add no distance', () => {
   assert.equal(engine.getTotalDistance(), 0)
   assert.equal(engine.getCurrentState().timestamp, 10000)
 })
+
+import { routeGeometry } from '../src/components/fitness/live-map-motion.ts'
+import { calculateTotalDistance } from '../src/lib/gps-tracking.ts'
+
+const reading = (time, lon, accuracy = 4) => ({
+  lat: 48, lon, timestamp: time * 1000, speed: null, heading: null, altitude: null, accuracy,
+})
+
+test('two precise fixes recover from a far-off start without a false sprint', () => {
+  const gps = new GPSFusionEngine()
+  const origin = gps.processGPS(reading(1, 2.4, 45))
+  assert.equal(gps.processGPS(reading(2, 2.37)), null)
+  const recovered = gps.processGPS(reading(3, 2.37004))
+  assert.equal(recovered.segmentStart, true)
+  assert.equal(recovered.accuracy, 4)
+  assert.equal(recovered.lon, 2.37004)
+  assert.equal(gps.getTotalDistance(), 0)
+  assert.equal(calculateTotalDistance([origin, recovered]), 0)
+})
+
+test('one jump and a stale reading cannot move the dot', () => {
+  const gps = new GPSFusionEngine()
+  gps.processGPS(reading(10, 2))
+  assert.equal(gps.processGPS(reading(11, 3)), null)
+  assert.equal(gps.processGPS(reading(8, 3)), null)
+  assert.equal(gps.getCurrentState().lon, 2)
+  assert.ok(gps.processGPS(reading(12, 2.00004)).lon < 2.00005)
+})
+
+test('GPS gaps split the line and preserve distance on either side', () => {
+  const gps = new GPSFusionEngine()
+  const points = [reading(1, 2), reading(2, 2.00004), reading(30, 2.01),
+    reading(31, 2.01004), reading(32, 2.01008)].map(x => gps.processGPS(x)).filter(Boolean)
+  const geometry = routeGeometry(points)
+  assert.deepEqual(geometry.coordinates.map(line => line.length), [2,2])
+  assert.ok(calculateTotalDistance(points) < 10)
+})
+
+test('gravity in device coordinates does not move a stationary runner', () => {
+  const gps = new GPSFusionEngine()
+  for (let second = 1; second <= 30; second++) {
+    gps.processIMU({accelerationX: 9.81, accelerationY: 0, accelerationZ: 0,
+      rotationAlpha: 0, rotationBeta: 0, rotationGamma: 0, timestamp: second * 1000})
+    gps.processGPS(reading(second, 2))
+  }
+  assert.equal(gps.getTotalDistance(), 0)
+  assert.equal(gps.getCurrentState().lon, 2)
+})

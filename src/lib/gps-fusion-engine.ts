@@ -39,6 +39,8 @@ export interface IMUReading {
 }
 
 export interface FusedState {
+  accuracy?: number;
+  segmentStart?: boolean;
   // Position (meters from start, converted to lat/lon for output)
   x: number;
   y: number;
@@ -355,6 +357,7 @@ export class GPSFusionEngine {
   private maxHistoryLength: number = 100;
   
   // Last readings
+  private candidate: GPSReading | null = null;
   private lastGPS: GPSReading | null = null;
   private lastIMU: IMUReading | null = null;
   
@@ -458,16 +461,32 @@ export class GPSFusionEngine {
    * Process a new GPS reading
    */
   processGPS(gps: GPSReading): FusedState | null {
-    // Reject outliers
-    if (this.isOutlier(gps)) {
-      // Still run prediction to keep state updated
-      if (this.currentState) {
-        const dt = (gps.timestamp - this.currentState.timestamp) / 1000;
-        this.predict(dt, gps.timestamp);
-      }
-      return this.currentState;
+    // A bad first fix or tunnel exit must not permanently lock tracking
+    // to the old location. Require two fresh, agreeing fixes to relocate.
+    const previous = this.lastGPS;
+    const gap = previous ? gps.timestamp - previous.timestamp : 0;
+    const rejected = this.isOutlier(gps);
+    let segmentStart = false;
+    if (rejected || gap > 15000) {
+      if (!previous || !(gap > 0) || !Number.isFinite(gps.timestamp) ||
+          !Number.isFinite(gps.lat) || !Number.isFinite(gps.lon) ||
+          Math.abs(gps.lat) > 90 || Math.abs(gps.lon) > 180 ||
+          !(gps.accuracy > 0 && gps.accuracy <= 30)) return null;
+      const candidate = this.candidate;
+      this.candidate = gps;
+      if (!candidate || gps.timestamp <= candidate.timestamp ||
+          gps.timestamp - candidate.timestamp > 10000 ||
+          haversineDistance(candidate.lat, candidate.lon, gps.lat, gps.lon) >
+            10 + (gps.timestamp - candidate.timestamp) * 0.008) return null;
+      segmentStart = true;
+      this.hasReference = false;
+      this.lastGPS = null;
+      this.currentState = null;
+      this.interpolationState = null;
+      this.headingInitialized = false;
     }
-    
+    this.candidate = null;
+
     // Initialize reference point
     if (!this.hasReference) {
       this.refLat = gps.lat;
@@ -487,13 +506,9 @@ export class GPSFusionEngine {
       ? (gps.timestamp - this.lastGPS.timestamp) / 1000 
       : 0;
     
-    // Predict forward
-    if (dt > 0 && this.lastIMU) {
-      this.kalman.predict(dt, this.lastIMU.accelerationX, this.lastIMU.accelerationY);
-    } else if (dt > 0) {
-      this.kalman.predict(dt);
-    }
-    
+    // Phone axes include orientation and gravity. They are not east/north.
+    if (dt > 0) this.kalman.predict(dt);
+
     // Update with GPS measurement
     this.kalman.update(x, y, gps.accuracy);
     
@@ -574,6 +589,8 @@ export class GPSFusionEngine {
       altitude: this.filteredAltitude,
       confidence: Math.max(0, 1 - this.kalman.getUncertainty() / 50),
       timestamp: gps.timestamp,
+      accuracy: gps.accuracy,
+      segmentStart,
       isPredicted: false,
     };
     
@@ -860,6 +877,7 @@ export class GPSFusionEngine {
     this.currentState = null;
     this.stateHistory = [];
     this.lastGPS = null;
+    this.candidate = null;
     this.lastIMU = null;
     this.filteredHeading = 0;
     this.headingInitialized = false;

@@ -15,6 +15,7 @@
  * @module components/fitness/workouts-page-v2
  */
 
+import { routeGeometry } from './live-map-motion';
 import { streetStyle, StreetCredit } from './workout-basemap';
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { usePermissionGuard } from "@/hooks/use-permission-guard";
@@ -191,18 +192,20 @@ function WorkoutDetailSheet({
       // Handle different route data formats
       if (Array.isArray(parsed)) {
         return parsed.map((p: any) => ({
-          lat: p.lat || p.latitude,
-          lon: p.lon || p.lng || p.longitude,
+          lat: p.lat ?? p.latitude,
+          lon: p.lon ?? p.lng ?? p.longitude,
           elevation: p.altitude || p.elevation,
+          segmentStart: p.segmentStart,
           timestamp: p.timestamp,
           heartRate: p.heartRate,
         }));
       }
       if (parsed.points) {
         return parsed.points.map((p: any) => ({
-          lat: p.lat || p.latitude,
-          lon: p.lon || p.lng || p.longitude,
+          lat: p.lat ?? p.latitude,
+          lon: p.lon ?? p.lng ?? p.longitude,
           elevation: p.altitude || p.elevation,
+          segmentStart: p.segmentStart,
           timestamp: p.timestamp,
         }));
       }
@@ -633,7 +636,7 @@ function WorkoutRouteMap({ routePoints }: { routePoints: GeoPoint[] }) {
             source.setData({
               type: 'Feature',
               properties: {},
-              geometry: { type: 'LineString', coordinates },
+              geometry: routeGeometry(routePoints),
             });
           }
           const segSource = mapRef.current.getSource('route-segments') as maplibregl.GeoJSONSource | undefined;
@@ -642,6 +645,7 @@ function WorkoutRouteMap({ routePoints }: { routePoints: GeoPoint[] }) {
           for (let i = 1; i < routePoints.length; i++) {
             const prev = routePoints[i - 1];
             const curr = routePoints[i];
+            if (curr.segmentStart) continue;
             const speed = curr.speed ?? 5;
             let color = '#10b981';
             if (speed * 3.6 > 20) color = '#ef4444';
@@ -688,10 +692,16 @@ function WorkoutRouteMap({ routePoints }: { routePoints: GeoPoint[] }) {
         doubleClickZoom: false,
       });
 
-      map.on('load', () => {
+      let raster = false;
+      map.on('error', event => {
+        if (raster || map.getSource('route') || !('sourceId' in event && event.sourceId === 'streets')) return;
+        raster = true;
+        map.setStyle(streetStyle(true), { diff: false });
+      });
+      map.once('load', () => {
         map.addSource('route', {
           type: 'geojson',
-          data: { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates } },
+          data: { type: 'Feature', properties: {}, geometry: routeGeometry(routePoints) },
         });
 
         // Route glow
@@ -727,6 +737,7 @@ function WorkoutRouteMap({ routePoints }: { routePoints: GeoPoint[] }) {
         for (let i = 1; i < routePoints.length; i++) {
           const prev = routePoints[i - 1];
           const curr = routePoints[i];
+          if (curr.segmentStart) continue;
           const speed = curr.speed ?? 5;
           let color = '#10b981';
           if (speed * 3.6 > 20) color = '#ef4444';
@@ -1855,6 +1866,7 @@ export function WorkoutsPage() {
           lat: p.lat,
           lon: p.lon,
           elevation: p.altitude,
+          segmentStart: p.segmentStart,
           timestamp: p.timestamp,
           heartRate: p.heartRate,
           speed: p.speed,
@@ -1947,6 +1959,7 @@ export function WorkoutsPage() {
         lat: p.lat,
         lon: p.lon,
         elevation: p.altitude ?? undefined,
+        segmentStart: p.segmentStart,
         timestamp: p.timestamp,
         heartRate: p.heartRate ?? undefined,
         speed: p.speed ?? undefined,

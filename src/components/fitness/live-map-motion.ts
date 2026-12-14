@@ -20,3 +20,13 @@ export function retarget(previous: Motion | null, to: Fix, now: number, reduced:
   const snap = reduced || gap > 5000 || Math.abs(from.lon - to.lon) > 180
   return { from, to, start: now, duration: snap ? 0 : Math.min(900, gap) }
 }
+
+// GPS recovery is a gap in the route, not a straight-line sprint.
+export function routeGeometry(points: (Fix & { segmentStart?: boolean })[]) {
+  const segments: [number, number][][] = []
+  for (const point of points) {
+    if (!segments.length || point.segmentStart) segments.push([])
+    segments[segments.length - 1].push([point.lon, point.lat])
+  }
+  return { type: 'MultiLineString' as const, coordinates: segments.filter(line => line.length > 1) }
+}

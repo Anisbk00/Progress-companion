@@ -16,7 +16,7 @@
 
 import { useState, useEffect, useRef, useCallback, useMemo, type MutableRefObject } from "react";
 import { streetStyle, StreetCredit } from './workout-basemap';
-import { retarget, sample, validFix, type Motion } from './live-map-motion';
+import { routeGeometry, retarget, sample, validFix, type Motion } from './live-map-motion';
 import { usePermissionGuard } from "@/hooks/use-permission-guard";
 import maplibregl, { type Map, type Marker, type GeoJSONSource } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
@@ -53,6 +53,7 @@ import type { GPSFusionEngine } from "@/lib/gps-fusion-engine";
 // ═══════════════════════════════════════════════════════════════
 
 export interface GeoPoint {
+  segmentStart?: boolean;
   lat: number;
   lon: number;
   elevation?: number;
@@ -633,33 +634,7 @@ export function LiveTrackingMap({
   const route = routeProp;
   const points = route?.points || [];
 
-  // Track previous theme to detect changes
-  const prevThemeRef = useRef(appTheme);
-
-  // Update map style when theme changes
-  useEffect(() => {
-    const map = mapRef.current;
-    if (!map) return;
-    
-    // Only update if theme actually changed
-    if (prevThemeRef.current !== appTheme) {
-      prevThemeRef.current = appTheme;
-      // Mark style as NOT loaded before switching - prevents stale route updates
-      styleLoadedRef.current = false;
-      queueMicrotask(() => setSourcesReady(false));
-      map.setStyle(streetStyle());
-    }
-  }, [appTheme]);
-
-  // ═══════════════════════════════════════════════════════════════
-  // INITIALIZE MAP
-  // ═══════════════════════════════════════════════════════════════
-
-  // FIX 12: Ref to track current colors for styledata handler
-  const colorsRef = useRef(colors);
-  useEffect(() => { colorsRef.current = colors; }, [colors]);
-
-  // FIX 9: Stabilize onMapReady with ref to prevent map teardown
+  const usingRaster = useRef(false);
   const onMapReadyRef = useRef(onMapReady);
   useEffect(() => { onMapReadyRef.current = onMapReady; }, [onMapReady]);
 
@@ -667,10 +642,10 @@ export function LiveTrackingMap({
     if (!mapContainerRef.current || isInitializedRef.current) return;
     
     isInitializedRef.current = true;
-    prevThemeRef.current = appTheme;
+    usingRaster.current = false;
 
     // Get initial center from route data, localStorage, or use default
-    let initialCenter: [number, number] = [9.5375, 33.8869]; // Default: Tunis
+    let initialCenter: [number, number] = [0, 0];
     let storedPosition: GeoPoint | null = null;
     
     // Priority 1: Use route data center if available (historical route view)
@@ -684,6 +659,7 @@ export function LiveTrackingMap({
         const stored = localStorage.getItem('progress-companion-last-position');
         if (stored) {
           const data = JSON.parse(stored);
+          if (!validFix(data)) throw new Error('Invalid stored location');
           initialCenter = [data.lon, data.lat];
           storedPosition = { lat: data.lat, lon: data.lon };
         }
@@ -692,6 +668,8 @@ export function LiveTrackingMap({
       }
     }
     
+    if (isTracking && validFix(currentPosition)) initialCenter = [currentPosition.lon, currentPosition.lat];
+
     // Set initial state via microtask to avoid synchronous setState in effect
     queueMicrotask(() => {
       setIsLoading(true);
@@ -717,18 +695,11 @@ export function LiveTrackingMap({
       });
 
       // A slow raster tile must not block GPS, the marker, or the live camera.
-      map.once('style.load', () => {
+      map.on('style.load', () => {
         setIsLoading(false);
         onMapReadyRef.current?.();
         
-        // Guard: styledata handler may have already added these sources
-        // (fires on both initial load AND after setStyle theme changes).
-        if (map.getSource('route')) {
-          // Sources already exist (added by styledata handler) — just mark ready
-          styleLoadedRef.current = true;
-          setSourcesReady(true);
-        } else {
-
+        if (map.getSource('route')) return;
         // Add route source for trajectory line
         map.addSource('route', {
           type: 'geojson',
@@ -747,11 +718,12 @@ export function LiveTrackingMap({
           id: 'route-glow',
           type: 'line',
           source: 'route',
+          layout: { 'line-cap': 'round', 'line-join': 'round' },
           paint: {
-            'line-color': colors.primary,
+            'line-color': '#ffffff',
             'line-width': 10,
-            'line-blur': 5,
-            'line-opacity': 0.3,
+            'line-blur': 0.6,
+            'line-opacity': 0.94,
           },
         });
 
@@ -760,6 +732,7 @@ export function LiveTrackingMap({
           id: 'route-line',
           type: 'line',
           source: 'route',
+          layout: { 'line-cap': 'round', 'line-join': 'round' },
           paint: {
             'line-color': colors.primary,
             'line-width': 5,
@@ -792,18 +765,13 @@ export function LiveTrackingMap({
           data: {
             type: 'Feature',
             geometry: {
-              type: 'Point',
-              coordinates: initialCenter,
+              type: 'MultiPoint',
+              coordinates: [],
             },
           } as any,
         });
 
-        // Convert primary color to rgba for accuracy circle (theme-aware)
-        const primaryR = parseInt(colors.primary.slice(1, 3), 16);
-        const primaryG = parseInt(colors.primary.slice(3, 5), 16);
-        const primaryB = parseInt(colors.primary.slice(5, 7), 16);
-        
-        // Uber-style accuracy circle - larger and more visible
+        const [primaryR, primaryG, primaryB] = [20, 117, 236];
         map.addLayer({
           id: 'accuracy-circle',
           type: 'circle',
@@ -822,8 +790,8 @@ export function LiveTrackingMap({
           data: {
             type: 'Feature',
             geometry: {
-              type: 'Point',
-              coordinates: initialCenter,
+              type: 'MultiPoint',
+              coordinates: [],
             },
           } as any,
         });
@@ -838,7 +806,9 @@ export function LiveTrackingMap({
             'circle-stroke-width': 0,
           },
         });
-        } // end else (sources created)
+        styleLoadedRef.current = true;
+        setSourcesReady(true);
+        if (positionMarkerRef.current) return;
 
         // ═════════════════════════════════════════════════════════════════════════
         // PREMIUM POSITION MARKER - Compact & Elegant
@@ -859,61 +829,19 @@ export function LiveTrackingMap({
           transition: 'transform 0.1s ease-out',
         });
 
-        // Create canvas for the arrow
-        const canvas = document.createElement('canvas');
-        canvas.width = 56;
-        canvas.height = 56;
-        canvas.style.width = '28px';
-        canvas.style.height = '28px';
-        const ctx = canvas.getContext('2d');
-        
-        if (ctx) {
-          ctx.clearRect(0, 0, 56, 56);
-          
-          // Subtle drop shadow
-          ctx.save();
-          ctx.shadowColor = 'rgba(0,0,0,0.25)';
-          ctx.shadowBlur = 3;
-          ctx.shadowOffsetY = 1;
-          
-          // Draw elegant arrow (pointing up/north)
-          // Clean triangular arrow with rounded base
-          ctx.beginPath();
-          ctx.moveTo(28, 4);        // Top point
-          ctx.lineTo(44, 40);       // Right bottom
-          ctx.quadraticCurveTo(28, 34, 28, 34);  // Inner curve right
-          ctx.quadraticCurveTo(28, 34, 12, 40);  // Inner curve left
-          ctx.lineTo(28, 4);        // Back to top
-          ctx.closePath();
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fill();
-          ctx.restore();
-          
-          // Inner colored arrow
-          ctx.beginPath();
-          ctx.moveTo(28, 8);        // Top point
-          ctx.lineTo(40, 36);       // Right bottom
-          ctx.quadraticCurveTo(28, 31, 28, 31);  // Inner curve
-          ctx.quadraticCurveTo(28, 31, 16, 36);  // Inner curve
-          ctx.lineTo(28, 8);        // Back to top
-          ctx.closePath();
-          ctx.fillStyle = colors.primary;
-          ctx.fill();
-        }
-
-        directionContainer.appendChild(canvas);
+        // The dot marks the fix. Its outer chevron points along the heading.
+        Object.assign(el.style, { pointerEvents: 'none', borderRadius: '50%', background: '#fff',
+          boxShadow: '0 2px 8px #18335855', width: '28px', height: '28px' });
+        Object.assign(directionContainer.style, {
+          background: '#1475ec', border: '4px solid white', borderRadius: '50%', boxSizing: 'border-box',
+        });
+        const tip = document.createElement('span');
+        Object.assign(tip.style, { position: 'absolute', top: '-15px', left: '3px',
+          width: '14px', height: '10px', background: '#1475ec',
+          clipPath: 'polygon(50% 0,100% 100%,50% 75%,0 100%)' });
+        directionContainer.appendChild(tip);
         el.appendChild(directionContainer);
 
-        // Inject CSS
-        const styleEl = document.createElement('style');
-        styleEl.textContent = `
-          .premium-position-marker {
-            pointer-events: none;
-          }
-        `;
-        el.appendChild(styleEl);
-        el.style.width = '28px';
-        el.style.height = '28px';
         directionArrowRef.current = directionContainer;
 
         positionMarkerRef.current = new maplibregl.Marker({
@@ -926,46 +854,29 @@ export function LiveTrackingMap({
           .addTo(map);
 
         
-        // Mark sources and style as ready - route can now be rendered
-        styleLoadedRef.current = true;
-        setSourcesReady(true);
+
       });
 
-      // Re-add sources when style changes (setStyle destroys all sources/layers)
-      map.on('styledata', () => {
-        requestAnimationFrame(() => {
-          if (map !== mapRef.current) return;
-          if (!map.getSource('route')) {
-            map.addSource('route', {
-              type: 'geojson',
-              data: { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: [] } },
-            });
-            map.addLayer({ id: 'route-glow', type: 'line', source: 'route', paint: { 'line-color': colorsRef.current.primary, 'line-width': 10, 'line-blur': 5, 'line-opacity': 0.3 } });
-            map.addLayer({ id: 'route-line', type: 'line', source: 'route', paint: { 'line-color': colorsRef.current.primary, 'line-width': 5 } });
-            map.addSource('route-segments', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
-            map.addLayer({ id: 'route-segments-layer', type: 'line', source: 'route-segments', paint: { 'line-color': ['get', 'color'], 'line-width': 5 } });
-            map.addSource('accuracy', { type: 'geojson', data: { type: 'Feature', geometry: { type: 'Point', coordinates: map.getCenter().toArray() } } as any });
-            const pr = parseInt(colorsRef.current.primary.slice(1,3),16), pg = parseInt(colorsRef.current.primary.slice(3,5),16), pb = parseInt(colorsRef.current.primary.slice(5,7),16);
-            // Uber-style larger accuracy circle
-            map.addLayer({ id: 'accuracy-circle', type: 'circle', source: 'accuracy', paint: { 'circle-radius': 60, 'circle-color': `rgba(${pr},${pg},${pb},0.12)`, 'circle-stroke-width': 2, 'circle-stroke-color': `rgba(${pr},${pg},${pb},0.35)` } });
-            // Outer glow ring
-            map.addSource('accuracy-glow', { type: 'geojson', data: { type: 'Feature', geometry: { type: 'Point', coordinates: map.getCenter().toArray() } } as any });
-            map.addLayer({ id: 'accuracy-glow-circle', type: 'circle', source: 'accuracy-glow', paint: { 'circle-radius': 100, 'circle-color': `rgba(${pr},${pg},${pb},0.05)`, 'circle-stroke-width': 0 } });
-          }
-          styleLoadedRef.current = true;
-          setSourcesReady(true);
-        });
+      map.on('sourcedata', event => {
+        if (event.sourceId === 'streets' && event.tile?.state === 'loaded') setTilesFailed(false);
       });
-
       map.on('error', event => {
-        if (('sourceId' in event && event.sourceId === 'streets') || event.error?.message?.includes('tile.openstreetmap.org')) {
-          setTilesFailed(true);
+        if (('sourceId' in event && event.sourceId === 'streets') ||
+            /tiles.openfreemap.org|tile.openstreetmap.org/.test(event.error?.message || '')) {
+          if (!usingRaster.current) {
+            usingRaster.current = true;
+            setSourcesReady(false);
+            styleLoadedRef.current = false;
+            map.setStyle(streetStyle(true), { diff: false });
+          } else if (event.error?.message?.includes('tile.openstreetmap.org')) {
+            setTilesFailed(true);
+          }
         }
         setIsLoading(false);
       });
 
       map.on('dragstart', () => {
-        if (!isTrackingRef.current) return;
+        if (!isTrackingRef.current || !motionRef.current) return;
         isFollowingRef.current = false;
         setIsFollowing(false);
       });
@@ -1203,10 +1114,7 @@ export function LiveTrackingMap({
         source.setData({
           type: 'Feature',
           properties: {},
-          geometry: {
-            type: 'LineString',
-            coordinates,
-          },
+          geometry: routeGeometry(points),
         });
       } else {
         // Route source not yet ready
@@ -1220,6 +1128,7 @@ export function LiveTrackingMap({
         for (let i = 1; i < points.length; i++) {
           const prev = points[i - 1];
           const curr = points[i];
+          if (curr.segmentStart) continue;
           
           // Calculate speed for this segment
           const speed = curr.speed ?? 
@@ -1230,7 +1139,7 @@ export function LiveTrackingMap({
                 ) / ((curr.timestamp - prev.timestamp) / 1000)
               : 5); // Default 5 m/s
           
-          const color = getSpeedColor(speed, appTheme);
+          const color = isTracking ? '#ef502b' : getSpeedColor(speed, appTheme);
           
           features.push({
             type: 'Feature',
@@ -1339,14 +1248,18 @@ export function LiveTrackingMap({
       const fix = latestFix.current;
       const pos: GeoPoint | null | undefined = validFix(fused) ? {
         lat: fused.lat, lon: fused.lon, heading: fused.heading, speed: fused.speed,
-        elevation: fused.altitude, accuracy: fix?.accuracy, timestamp: fused.timestamp,
+        elevation: fused.altitude, accuracy: fused.accuracy ?? fix?.accuracy, timestamp: fused.timestamp, segmentStart: fused.segmentStart,
       } : fix;
       if (!validFix(pos)) return;
 
       if (!lastFix || lastFix.lat !== pos.lat || lastFix.lon !== pos.lon ||
           lastFix.timestamp !== pos.timestamp || lastFix.accuracy !== pos.accuracy) {
         if (!motionRef.current || motionRef.current.to.lat !== pos.lat || motionRef.current.to.lon !== pos.lon) {
-          motionRef.current = retarget(motionRef.current, pos, time, reduced.matches);
+          motionRef.current = retarget(pos.segmentStart ? null : motionRef.current, pos, time, reduced.matches);
+        }
+        if (pos.segmentStart) {
+          prevPosForCogRef.current = null;
+          cogRef.current = null;
         }
         lastFix = pos;
         haloDirty = true;
@@ -1399,7 +1312,7 @@ export function LiveTrackingMap({
           (moved || (turned && mapMode === 'heading-up'))) {
         map.jumpTo({ center: lngLat, bearing: mapMode === 'heading-up' ? Math.max(0, lastHeading) : 0 });
       }
-      lastDrawn = point;
+      if (!map.isZooming()) lastDrawn = point;
 
       // Avoid invalidating the MapLibre style every frame.
       if (moved || map.getZoom() !== haloZoom) haloDirty = true;
@@ -1666,6 +1579,9 @@ export function LiveTrackingMap({
     >
       {/* Loading overlay */}
       <AnimatePresence>
+        {isTracking && gpsStatus !== 'acquired' && !isLoading && (
+          <div className="absolute inset-0 z-[9] bg-slate-100/95" />
+        )}
         {isLoading && (
           <motion.div
             initial={{ opacity: 1 }}
@@ -1686,6 +1602,13 @@ export function LiveTrackingMap({
           </motion.div>
         )}
       </AnimatePresence>
+
+      {isTracking && !isPaused && !gpsError && gpsStatus === 'acquired' && userPosition?.accuracy && (
+        <div className="absolute left-3 top-3 z-10 flex items-center gap-2 rounded-full bg-white/95 px-3 py-1.5 text-xs font-semibold text-slate-800 shadow-md">
+          <span className={cn("h-2 w-2 rounded-full", userPosition.accuracy <= 15 ? "bg-emerald-500" : "bg-amber-500")} />
+          GPS ±{Math.ceil(userPosition.accuracy)} m
+        </div>
+      )}
 
       {/* GPS Status Indicator - Premium Glass Style (theme-aware) */}
       <AnimatePresence>
@@ -1864,26 +1787,6 @@ export function LiveTrackingMap({
         </motion.div>
       )}
 
-      {/* Speed Legend - Shows when tracking in fullscreen mode (theme-aware) */}
-      {isFullscreen && isTracking && points.length > 1 && (
-        <div className="absolute bottom-2 left-2 z-10 sm:bottom-3 sm:left-3">
-          <div 
-            className="flex items-center gap-2 px-2 sm:px-3 py-1.5 sm:py-2 rounded-xl backdrop-blur-xl border shadow-lg"
-            style={{ backgroundColor: colors.bgCard, borderColor: colors.border }}
-          >
-            <span className="text-[10px] sm:text-[11px] uppercase font-medium" style={{ color: colors.textMuted }}>Speed</span>
-            <div className="flex items-center gap-0.5 sm:gap-1">
-              <div className="w-3 h-1.5 sm:w-4 sm:h-2 rounded-sm" style={{ background: getSpeedColor(3, appTheme) }} />
-              <div className="w-3 h-1.5 sm:w-4 sm:h-2 rounded-sm" style={{ background: getSpeedColor(8, appTheme) }} />
-              <div className="w-3 h-1.5 sm:w-4 sm:h-2 rounded-sm" style={{ background: getSpeedColor(15, appTheme) }} />
-              <div className="w-3 h-1.5 sm:w-4 sm:h-2 rounded-sm" style={{ background: getSpeedColor(22, appTheme) }} />
-              <div className="w-3 h-1.5 sm:w-4 sm:h-2 rounded-sm" style={{ background: getSpeedColor(35, appTheme) }} />
-            </div>
-            <span className="text-[10px] sm:text-[11px]" style={{ color: colors.textMuted }}>slow → fast</span>
-          </div>
-        </div>
-      )}
-
       {/* Recenter Button - Shows when user pans away (theme-aware) */}
       <AnimatePresence>
         {!isFollowing && userPosition && (
@@ -1909,14 +1812,11 @@ export function LiveTrackingMap({
         <button type="button" className="absolute left-2 top-14 z-10 rounded-lg bg-white px-3 py-2 text-sm text-slate-900 shadow"
           onClick={() => {
             const map = mapRef.current;
-            if (!map || !map.getSource('streets')) return;
-            // Recreate only the raster source. Reloading failed textures in
-            // place can leave WebGL rendering tiles without an image.
-            const style = streetStyle();
-            map.removeLayer('street-map');
-            map.removeSource('streets');
-            map.addSource('streets', style.sources.streets);
-            map.addLayer(style.layers[0], map.getStyle().layers[0]?.id);
+            if (!map) return;
+            usingRaster.current = false;
+            setSourcesReady(false);
+            styleLoadedRef.current = false;
+            map.setStyle(streetStyle(), { diff: false });
             setTilesFailed(false);
           }}>
           Street map unavailable · Retry
