@@ -15,6 +15,7 @@
  */
 
 import { useState, useEffect, useRef, useCallback, useMemo, type MutableRefObject } from "react";
+import { streetStyle, StreetCredit } from './workout-basemap';
 import { retarget, sample, validFix, type Motion } from './live-map-motion';
 import { usePermissionGuard } from "@/hooks/use-permission-guard";
 import maplibregl, { type Map, type Marker, type GeoJSONSource } from "maplibre-gl";
@@ -177,70 +178,6 @@ function getThemeColors(theme: AppTheme): ThemeColors {
       };
   }
 }
-
-// ═══════════════════════════════════════════════════════════════
-// MAP STYLE - Theme-aware styles
-// ═══════════════════════════════════════════════════════════════
-
-const createMapStyle = (theme: AppTheme) => {
-  const colors = getThemeColors(theme);
-  const isDark = colors.isDark || theme === 'gymbro';
-  const styleName = isDark ? 'dark' : 'light';
-  
-  // Use our server-side tile proxy to bypass CORS issues entirely.
-  // MapLibre GL JS v5+ uses fetch() for raster tiles, which requires
-  // CORS headers from the tile server. CARTO's CDN doesn't always provide
-  // correct CORS headers, causing "Failed to fetch" errors.
-  // The proxy also provides automatic server fallback and caching.
-  const proxyTile = `/api/map-tiles?style=${styleName}&z={z}&x={x}&y={y}`;
-  
-  // Direct CARTO URLs as fallback for Capacitor/mobile (static export, no API routes)
-  const darkDirectTiles = [
-    "https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png",
-    "https://b.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png",
-    "https://c.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png",
-    "https://d.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png",
-  ];
-  
-  const lightDirectTiles = [
-    "https://a.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png",
-    "https://b.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png",
-    "https://c.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png",
-    "https://d.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png",
-  ];
-  
-  // Use proxy on web (Vercel), direct tiles on mobile (Capacitor static export)
-  const isMobileBuild = typeof window !== 'undefined' && 
-    (window.location.protocol === 'capacitor:' || 
-     window.location.protocol === 'file:' ||
-     document.documentElement.getAttribute('data-capacitor') === 'true');
-  
-  const tiles = isMobileBuild 
-    ? (isDark ? darkDirectTiles : lightDirectTiles)
-    : [proxyTile];
-  
-  return {
-    version: 8 as const,
-    name: isDark ? "Dark Premium" : "Light Premium",
-    sources: {
-      "carto-tiles": {
-        type: "raster" as const,
-        tiles,
-        tileSize: 256,
-        attribution: "© OpenStreetMap © CARTO",
-      },
-    },
-    layers: [
-      {
-        id: "carto-base",
-        type: "raster" as const,
-        source: "carto-tiles",
-        minzoom: 2,
-        maxzoom: 18,
-      },
-    ],
-  };
-};
 
 // ═══════════════════════════════════════════════════════════════
 // UTILITY FUNCTIONS
@@ -609,6 +546,7 @@ export function LiveTrackingMap({
   const deviceOrientationHandlerRef = useRef<((e: DeviceOrientationEvent) => void) | null>(null);
 
   const [isLoading, setIsLoading] = useState(true);
+  const [tilesFailed, setTilesFailed] = useState(false);
   const [isOnline, setIsOnline] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [gpsStatus, setGpsStatus] = useState<'idle' | 'acquiring' | 'acquired' | 'error'>('idle');
@@ -709,7 +647,7 @@ export function LiveTrackingMap({
       // Mark style as NOT loaded before switching - prevents stale route updates
       styleLoadedRef.current = false;
       queueMicrotask(() => setSourcesReady(false));
-      map.setStyle(createMapStyle(appTheme));
+      map.setStyle(streetStyle());
     }
   }, [appTheme]);
 
@@ -767,7 +705,7 @@ export function LiveTrackingMap({
     try {
       const map = new maplibregl.Map({
         container: mapContainerRef.current,
-        style: createMapStyle(appTheme),
+        style: streetStyle(),
         center: initialCenter,
         zoom: defaultZoom,
         minZoom: 2,
@@ -1019,36 +957,10 @@ export function LiveTrackingMap({
         });
       });
 
-      map.on('error', (e) => {
-        // Tile/AJAX/CORS errors are non-fatal — the map still works without background tiles.
-        // MapLibre fires these for every failed tile request (CORS, 404, network timeout).
-        // Only show "Failed to load map" for truly fatal initialization errors.
-        const errorObj = (e as any)?.error || (e as any) || {};
-        const errorType = String(errorObj.type || errorObj.status || '');
-        const errorMsg = String(errorObj.message || '');
-        const errorName = String(errorObj.name || '');
-        
-        // Non-fatal: tile loading, CORS, AJAX, network errors
-        const isNonFatal = 
-          errorType.includes('tile') || 
-          errorType.includes('image') || 
-          errorType.includes('raster') || 
-          errorType.includes('404') ||
-          errorType.includes('ajax') ||
-          errorType.includes('fetch') ||
-          errorName.includes('AJAXError') ||
-          errorMsg.includes('Failed to fetch') ||
-          errorMsg.includes('NetworkError') ||
-          errorMsg.includes('CORS') ||
-          errorMsg.includes('LoadError') ||
-          errorMsg.includes('canceled');
-        
-        if (isNonFatal) {
-          // Tile loading errors are non-fatal - map still works, just no background tiles
-        } else {
-          // Only log but don't show error UI — the map container and overlays still work
+      map.on('error', event => {
+        if (('sourceId' in event && event.sourceId === 'streets') || event.error?.message?.includes('tile.openstreetmap.org')) {
+          setTilesFailed(true);
         }
-        // Always mark loading as done so the UI isn't stuck
         setIsLoading(false);
       });
 
@@ -1991,6 +1903,25 @@ export function LiveTrackingMap({
           </motion.button>
         )}
       </AnimatePresence>
+
+      <StreetCredit />
+      {tilesFailed && (
+        <button type="button" className="absolute left-2 top-14 z-10 rounded-lg bg-white px-3 py-2 text-sm text-slate-900 shadow"
+          onClick={() => {
+            const map = mapRef.current;
+            if (!map || !map.getSource('streets')) return;
+            // Recreate only the raster source. Reloading failed textures in
+            // place can leave WebGL rendering tiles without an image.
+            const style = streetStyle();
+            map.removeLayer('street-map');
+            map.removeSource('streets');
+            map.addSource('streets', style.sources.streets);
+            map.addLayer(style.layers[0], map.getStyle().layers[0]?.id);
+            setTilesFailed(false);
+          }}>
+          Street map unavailable · Retry
+        </button>
+      )}
 
       {/* Error Message */}
       <AnimatePresence>

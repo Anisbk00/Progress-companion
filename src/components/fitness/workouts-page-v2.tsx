@@ -15,6 +15,7 @@
  * @module components/fitness/workouts-page-v2
  */
 
+import { streetStyle, StreetCredit } from './workout-basemap';
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { usePermissionGuard } from "@/hooks/use-permission-guard";
 import { PermissionRequiredDialog } from "@/components/shared/permission-required-dialog";
@@ -674,23 +675,7 @@ function WorkoutRouteMap({ routePoints }: { routePoints: GeoPoint[] }) {
 
       const map = new maplibregl.Map({
         container: containerRef.current,
-        style: {
-          version: 8 as const,
-          sources: {
-            "carto-tiles": {
-              type: "raster" as const,
-              tiles: [
-                "https://a.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png",
-                "https://b.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png",
-                "https://c.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png",
-                "https://d.basemaps.cartocdn.com/light_all/{z}/{x}/{y}.png",
-              ],
-              tileSize: 256,
-              attribution: "© OpenStreetMap © CARTO",
-            },
-          },
-          layers: [{ id: "carto-base", type: "raster" as const, source: "carto-tiles", minzoom: 2, maxzoom: 18 }],
-        },
+        style: streetStyle(),
         center,
         zoom: 14,
         minZoom: 2,
@@ -803,7 +788,12 @@ function WorkoutRouteMap({ routePoints }: { routePoints: GeoPoint[] }) {
     };
   }, []);
 
-  return <div ref={containerRef} style={{ height: 'clamp(160px, 40vw, 200px)', width: '100%', touchAction: 'pan-y' }} />;
+  return (
+    <div className="relative">
+      <div ref={containerRef} style={{ height: 'clamp(160px, 40vw, 200px)', width: '100%', touchAction: 'pan-y' }} />
+      <StreetCredit />
+    </div>
+  );
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -2297,7 +2287,7 @@ export function WorkoutsPage() {
         </div>
 
         {/* Metrics Dashboard - scrolls with content */}
-        <div className="relative z-10 px-4 -mt-8">
+        <div className="relative z-10 px-4 mt-2">
           <motion.div
             initial={prefersReducedMotion ? false : { opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
