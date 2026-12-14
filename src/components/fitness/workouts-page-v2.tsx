@@ -17,6 +17,7 @@
 
 import { routeGeometry } from './live-map-motion';
 import { streetStyle, StreetCredit } from './workout-basemap';
+import { requestPhoneHeading } from './phone-heading';
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { usePermissionGuard } from "@/hooks/use-permission-guard";
 import { PermissionRequiredDialog } from "@/components/shared/permission-required-dialog";
@@ -1788,6 +1789,7 @@ export function WorkoutsPage() {
 
   // Start workout
   const handleStart = useCallback(async () => {
+    void requestPhoneHeading();
     // Request location permission — on PWA, call getCurrentPosition() FIRST
     // directly to trigger the browser prompt within the user gesture context.
     // Then proceed with the hook's request() which handles state updates.

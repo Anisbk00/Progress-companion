@@ -13,6 +13,7 @@
 
 "use client";
 
+import { requestPhoneHeading } from './phone-heading';
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { motion, AnimatePresence, useReducedMotion } from "framer-motion";
 import {
@@ -887,6 +888,7 @@ export function WorkoutTrackingPage() {
 
   // Handlers
   const handleStartWorkout = useCallback(async () => {
+    void requestPhoneHeading();
     try {
       await startTracking(selectedActivity);
     } catch (error) {

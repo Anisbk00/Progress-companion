@@ -15,6 +15,7 @@
  */
 
 import { useState, useEffect, useRef, useCallback, useMemo, type MutableRefObject } from "react";
+import { requestPhoneHeading, stepHeading, watchPhoneHeading } from './phone-heading';
 import { streetStyle, StreetCredit } from './workout-basemap';
 import { routeGeometry, retarget, sample, validFix, type Motion } from './live-map-motion';
 import { usePermissionGuard } from "@/hooks/use-permission-guard";
@@ -543,8 +544,8 @@ export function LiveTrackingMap({
   const directionArrowRef = useRef<HTMLDivElement | null>(null);
   // Device orientation heading (compass) - direct from sensor, separate from fusion engine
   const deviceHeadingRef = useRef<number | null>(null);
-  // Device orientation event handler ref for cleanup
-  const deviceOrientationHandlerRef = useRef<((e: DeviceOrientationEvent) => void) | null>(null);
+  const displayedHeading = useRef<number | null>(null);
+  const [compassDenied, setCompassDenied] = useState(false);
 
   const [isLoading, setIsLoading] = useState(true);
   const [tilesFailed, setTilesFailed] = useState(false);
@@ -826,7 +827,7 @@ export function LiveTrackingMap({
           position: 'relative',
           width: '28px',
           height: '28px',
-          transition: 'transform 0.1s ease-out',
+          willChange: 'transform',
         });
 
         // The dot marks the fix. Its outer chevron points along the heading.
@@ -1236,7 +1237,8 @@ export function LiveTrackingMap({
     let haloDirty = true;
     let haloZoom = -1;
     let lastDrawn: { lat: number; lon: number } | null = null;
-    let lastHeading = -1;
+    let lastHeading: number | null = null;
+    let previousFrame = performance.now();
     let lastFix: GeoPoint | null = null;
 
     const animate = (time: number) => {
@@ -1299,8 +1301,12 @@ export function LiveTrackingMap({
       const lngLat: [number, number] = [point.lon, point.lat];
       const moved = lastDrawn?.lat !== point.lat || lastDrawn?.lon !== point.lon;
       if (moved) marker.setLngLat(lngLat);
-      const heading = deviceHeadingRef.current ?? cogRef.current ?? pos.heading ?? 0;
-      const turned = Number.isFinite(heading) && Math.abs(lastHeading - heading) > 0.5;
+      const target = deviceHeadingRef.current ?? cogRef.current ?? pos.heading ?? 0;
+      const heading = stepHeading(displayedHeading.current, Number.isFinite(target) ? target : 0,
+        time - previousFrame, reduced.matches);
+      previousFrame = time;
+      displayedHeading.current = heading;
+      const turned = lastHeading === null || Math.abs(lastHeading - heading) >= 0.1;
       if (turned && directionArrowRef.current) {
         directionArrowRef.current.style.transform = 'rotate(' + heading + 'deg)';
         lastHeading = heading;
@@ -1310,7 +1316,7 @@ export function LiveTrackingMap({
       // rotate animation would cancel the preceding camera transition.
       if (isFollowingRef.current && !recentering.current && !map.isZooming() &&
           (moved || (turned && mapMode === 'heading-up'))) {
-        map.jumpTo({ center: lngLat, bearing: mapMode === 'heading-up' ? Math.max(0, lastHeading) : 0 });
+        map.jumpTo({ center: lngLat, bearing: mapMode === 'heading-up' ? heading : 0 });
       }
       if (!map.isZooming()) lastDrawn = point;
 
@@ -1337,171 +1343,35 @@ export function LiveTrackingMap({
   }, [isTracking, isPaused, sourcesReady, fusionEngineRef, mapMode]);
 
   // ═══════════════════════════════════════════════════════════════
-  // DEVICE ORIENTATION - Compass heading for direction arrow
-  // This provides real-time compass heading that rotates the arrow
-  // even when GPS heading is null (walking slowly, standing still).
-  // Also feeds into the fusion engine for heading-up map rotation.
-  // ═══════════════════════════════════════════════════════════════
+  // Read the compass independently of GPS. Keep the arrow responsive
+  // while standing still and during a pause, without moving the route.
+  const historyView = !isTracking && points.length > 0;
+  useEffect(() => {
+    if (historyView) return;
+    return watchPhoneHeading(angle => {
+      deviceHeadingRef.current = angle;
+      if (angle !== null) setCompassDenied(false);
+    });
+  }, [historyView]);
 
   useEffect(() => {
-    if (!isTracking) {
-      // Clear device heading when not tracking
-      deviceHeadingRef.current = null;
-      return;
-    }
-
-    // Smoothed compass heading to reduce jitter
-    let smoothCompassHeading: number | null = null;
-
-    const handleOrientation = (event: DeviceOrientationEvent) => {
-      // Use webkitCompassHeading on iOS (more reliable), alpha on Android
-      let heading: number | null = null;
-
-      if ('webkitCompassHeading' in event) {
-        // iOS: webkitCompassHeading is already in degrees from North, clockwise
-        heading = (event as any).webkitCompassHeading;
-      } else if (event.alpha !== null) {
-        // Android/Standard: alpha is 0-360, but for compass heading
-        // we need to adjust based on screen orientation
-        const alpha = event.alpha;
-        // Check if absolute orientation is available (means compass is calibrated)
-        if (event.absolute || (event.beta !== null && event.gamma !== null)) {
-          // Convert alpha to compass heading
-          // alpha: 0 = North on absolute devices, but on relative devices it's different
-          // For most Android devices, compass heading = (360 - alpha) % 360
-          heading = (360 - alpha!) % 360;
-          
-          // Adjust for screen orientation
-          const screenOrientation = (screen.orientation?.angle ?? 0);
-          heading = (heading + screenOrientation) % 360;
-        }
+    if (!sourcesReady || historyView || (isTracking && !isPaused)) return;
+    let frame: number;
+    let previous = performance.now();
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const rotate = (now: number) => {
+      const target = deviceHeadingRef.current;
+      if (target !== null && directionArrowRef.current) {
+        const heading = stepHeading(displayedHeading.current, target, now - previous, reduced.matches);
+        displayedHeading.current = heading;
+        directionArrowRef.current.style.transform = 'rotate(' + heading + 'deg)';
       }
-
-      if (heading !== null && !isNaN(heading)) {
-        // Smooth the compass reading to reduce jitter
-        if (smoothCompassHeading === null) {
-          smoothCompassHeading = heading;
-        } else {
-          // Handle angle wraparound for smooth interpolation
-          let diff = heading - smoothCompassHeading;
-          if (diff > 180) diff -= 360;
-          if (diff < -180) diff += 360;
-          // Responsive smoothing - 30% step for quick response with some dampening
-          smoothCompassHeading = (smoothCompassHeading + diff * 0.3 + 360) % 360;
-        }
-        deviceHeadingRef.current = smoothCompassHeading;
-      }
+      previous = now;
+      frame = requestAnimationFrame(rotate);
     };
-
-    // Request permission on iOS 13+ (requires user gesture context)
-    const requestIOSPermission = async () => {
-      if (typeof DeviceOrientationEvent !== 'undefined' && typeof (DeviceOrientationEvent as any).requestPermission === 'function') {
-        try {
-          const response = await (DeviceOrientationEvent as any).requestPermission();
-          if (response === 'granted') {
-            window.addEventListener('deviceorientation', handleOrientation, true);
-          }
-        } catch {
-          // Permission denied or not available
-        }
-      } else {
-        // Non-iOS or older iOS - just add the listener
-        window.addEventListener('deviceorientation', handleOrientation, true);
-      }
-    };
-
-    requestIOSPermission();
-
-    // Also feed compass heading into fusion engine for heading-up mode
-    const feedCompassToEngine = () => {
-      if (fusionEngineRef?.current && deviceHeadingRef.current !== null) {
-        const engine = fusionEngineRef.current;
-        // Use the compass heading to update the engine's filtered heading
-        // This ensures heading-up mode works even without GPS heading
-        const imuReading: import('@/lib/gps-fusion-engine').IMUReading = {
-          accelerationX: 0,
-          accelerationY: 0,
-          accelerationZ: 0,
-          rotationAlpha: deviceHeadingRef.current !== null ? (360 - deviceHeadingRef.current) % 360 : 0,
-          rotationBeta: 0,
-          rotationGamma: 0,
-          timestamp: Date.now(),
-        };
-        engine.processIMU(imuReading);
-      }
-    };
-
-    // Feed compass to engine at a reasonable rate
-    const compassFeedInterval = setInterval(feedCompassToEngine, 200);
-
-    deviceOrientationHandlerRef.current = handleOrientation;
-
-    return () => {
-      window.removeEventListener('deviceorientation', handleOrientation, true);
-      deviceHeadingRef.current = null;
-      smoothCompassHeading = null;
-      if (deviceOrientationHandlerRef.current) {
-        deviceOrientationHandlerRef.current = null;
-      }
-      clearInterval(compassFeedInterval);
-    };
-  }, [isTracking, fusionEngineRef]);
-
-  // ═══════════════════════════════════════════════════════════════
-  // DEVICE ORIENTATION - Always-on compass for pre-workout arrow rotation
-  // This keeps the direction arrow rotating even before starting a workout.
-  // The tracking-mode listener above feeds into the fusion engine for full tracking.
-  // ═══════════════════════════════════════════════════════════════
-
-  useEffect(() => {
-    // If tracking is active, the tracking-mode listener handles everything
-    if (isTracking) return;
-
-    let smoothCompassHeading: number | null = null;
-
-    const handleOrientation = (event: DeviceOrientationEvent) => {
-      let heading: number | null = null;
-
-      if ('webkitCompassHeading' in event) {
-        heading = (event as any).webkitCompassHeading;
-      } else if (event.alpha !== null && (event.absolute || (event.beta !== null && event.gamma !== null))) {
-        const alpha = event.alpha;
-        heading = (360 - alpha!) % 360;
-        const screenOrientation = (screen.orientation?.angle ?? 0);
-        heading = (heading + screenOrientation) % 360;
-      }
-
-      if (heading !== null && !isNaN(heading)) {
-        if (smoothCompassHeading === null) {
-          smoothCompassHeading = heading;
-        } else {
-          let diff = heading - smoothCompassHeading;
-          if (diff > 180) diff -= 360;
-          if (diff < -180) diff += 360;
-          smoothCompassHeading = (smoothCompassHeading + diff * 0.3 + 360) % 360;
-        }
-        deviceHeadingRef.current = smoothCompassHeading;
-      }
-    };
-
-    // Request permission on iOS 13+
-    if (typeof DeviceOrientationEvent !== 'undefined' && typeof (DeviceOrientationEvent as any).requestPermission === 'function') {
-      (DeviceOrientationEvent as any).requestPermission().then((response: string) => {
-        if (response === 'granted') {
-          window.addEventListener('deviceorientation', handleOrientation, true);
-        }
-      }).catch(() => {});
-    } else {
-      window.addEventListener('deviceorientation', handleOrientation, true);
-    }
-
-    return () => {
-      window.removeEventListener('deviceorientation', handleOrientation, true);
-      if (!isTracking) {
-        deviceHeadingRef.current = null;
-      }
-    };
-  }, [isTracking]);
+    frame = requestAnimationFrame(rotate);
+    return () => cancelAnimationFrame(frame);
+  }, [historyView, isTracking, isPaused, sourcesReady]);
 
   // ═══════════════════════════════════════════════════════════════
   // ONLINE/OFFLINE DETECTION
@@ -1667,6 +1537,12 @@ export function LiveTrackingMap({
         </div>
       )}
 
+      {compassDenied && (
+        <div role="status" className="absolute left-3 top-14 right-16 z-10 rounded-xl bg-white/95 p-2 text-xs text-slate-800 shadow">
+          Compass unavailable. Using GPS direction while moving.
+        </div>
+      )}
+
       {/* Top Right: Control Buttons - Theme-aware Glass */}
       {showFollowingControls && (
         <div className={cn("absolute right-2 flex flex-col gap-2 z-10 sm:right-3")}
@@ -1675,7 +1551,14 @@ export function LiveTrackingMap({
           {/* Compass Mode */}
           <motion.button
             whileTap={{ scale: 0.9 }}
-            onClick={() => setMapMode(prev => prev === 'north-up' ? 'heading-up' : 'north-up')}
+            aria-label={mapMode === 'north-up' ? 'Rotate map with phone' : 'Keep north up'}
+            aria-pressed={mapMode === 'heading-up'}
+            onClick={() => {
+              if (deviceHeadingRef.current === null) {
+                void requestPhoneHeading().then(granted => setCompassDenied(!granted));
+              }
+              setMapMode(prev => prev === 'north-up' ? 'heading-up' : 'north-up');
+            }}
             className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl flex items-center justify-center transition-all backdrop-blur-xl border shadow-lg"
             style={{ 
               backgroundColor: mapMode === 'heading-up' ? colors.primary : colors.bgCard,
@@ -1684,7 +1567,7 @@ export function LiveTrackingMap({
             }}
             title={mapMode === 'north-up' ? 'Heading-up mode' : 'North-up mode'}
           >
-            <Compass className={cn("w-4 h-4 sm:w-5 sm:h-5", mapMode === 'heading-up' && "animate-spin")} style={{ animationDuration: '3s' }} />
+            <Compass className="w-4 h-4 sm:w-5 sm:h-5" />
           </motion.button>
 
           {/* Follow Position */}
