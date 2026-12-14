@@ -435,12 +435,14 @@ export class UnifiedDataService {
   async create<T extends TableNames>(
     tableName: T,
     data: Omit<TableInsert<T>, 'user_id'>,
-    options?: WriteOptions
+    options?: WriteOptions & { onQueued?: () => void }
   ): Promise<TableRow<T>> {
     const now = timestamp();
     const id = generateId();
     
-    // DEBUG: Log the incoming data and userId state
+    if (options?.onQueued && tableName === 'workouts' && !this.userId) {
+      throw new Error('Cannot save a workout without a user');
+    }
     
     // Create full record with required fields
     // FIX: Only add device_id / client_timestamp if the table actually has those columns.
@@ -510,6 +512,11 @@ export class UnifiedDataService {
             // Even if we can't fetch, return the local record as it was accepted
             return record;
           }
+          // Keep the summary open for validation and permission errors.
+          if (options.onQueued && (/^(22|23|42|PGRST)/.test(errorCode) ||
+              (statusCode >= 400 && statusCode < 500 && ![408, 429].includes(statusCode)))) {
+            throw new Error(error.message);
+          }
           // CRITICAL FIX: When immediate:true, the caller expects the write to succeed.
           // Swallowing the error causes silent data loss — the UI shows the optimistic
           // update but the server never receives it. Throw so the caller can rollback.
@@ -521,6 +528,10 @@ export class UnifiedDataService {
             record,
             { priority: options?.priority }
           );
+          if (options.onQueued) {
+            options.onQueued();
+            return record;
+          }
           const errMsg = `[UDS] Immediate create failed for ${tableName}: ${error.message} (code=${errorCode}, status=${statusCode})`;
           throw new Error(errMsg);
         } else if (result) {
@@ -531,6 +542,10 @@ export class UnifiedDataService {
         // If no result and no error, the upsert succeeded but returned no data
         return record;
       }
+      if (options.onQueued) {
+        await this.syncManager.enqueue('INSERT', tableName as TableName, id, record, { priority: 1 });
+        options.onQueued();
+      }
     } else {
       // CRITICAL FIX: immediate mode + offline → fallback to sync queue
       // Previously this was a data loss gap: the record was only in volatile memory cache
@@ -539,10 +554,11 @@ export class UnifiedDataService {
         tableName as TableName,
         id,
         record,
-        { priority: (options?.priority ?? 'high') as any }
+        { priority: options?.priority ?? 1 }
       );
+      options?.onQueued?.();
     }
-     
+
     return record;
   }
   

@@ -48,10 +48,12 @@ import { apiFetch } from '@/lib/mobile-api';
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { trackedWorkout } from "@/lib/gps-tracking";
+import { deleteOfflineWorkout } from "@/lib/offline-storage";
 import { useApp } from "@/contexts/app-context";
 import { useWorkoutSync } from "@/hooks/use-workout-sync";
 import { useGPSTracking } from "@/hooks/use-gps-tracking";
-import { saveOfflineWorkout } from '@/lib/offline-storage';
+
 import {
   formatDuration,
   formatDistance,
@@ -831,7 +833,7 @@ function WorkoutHistoryItem({
 
 export function WorkoutTrackingPage() {
   // Global context
-  const { workouts, workoutsLoading, refetchWorkouts, latestWeight, userProfile } = useApp();
+  const { workouts, workoutsLoading, addWorkout, refetchWorkouts, latestWeight, userProfile } = useApp();
   const { isSyncing } = useWorkoutSync();
 
   // Estimated max heart rate (Tanaka formula: 208 - 0.7 × age).
@@ -883,7 +885,7 @@ export function WorkoutTrackingPage() {
   const [showGPXImport, setShowGPXImport] = useState(false);
   const [mapExpanded, setMapExpanded] = useState(false);
   const [mapFullscreen, setMapFullscreen] = useState(false);
-  const [isSaving, setIsSaving] = useState(false);
+
   const prefersReducedMotion = useReducedMotion();
 
   // Handlers
@@ -899,98 +901,33 @@ export function WorkoutTrackingPage() {
     const finalSession = await stopTracking();
     if (finalSession) {
       setCompletedSession(finalSession);
-      setCompletedMetrics(metrics);
+      setCompletedMetrics(finalSession.finalMetrics ?? metrics);
       setShowSummary(true);
     }
   }, [stopTracking, metrics]);
 
   const handleSaveWorkout = useCallback(async (notes?: string, rating?: number) => {
-    if (!completedSession || !completedMetrics) return;
-
+    if (!completedSession) return;
     try {
-      const response = await apiFetch("/api/workouts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          activityType: completedSession.activityType,
-          durationMinutes: Math.round(completedSession.totalDuration / 60),
-          activeDuration: Math.round(completedSession.movingTime),
-          distanceMeters: Math.round(completedSession.totalDistance),
-          caloriesBurned: Math.round(completedSession.calories),
-          routeData: JSON.stringify(completedSession.points),
-          elevationGain: completedSession.elevationGain,
-          avgPace: completedSession.avgPace,
-          avgSpeed: completedSession.avgSpeed,
-          avgHeartRate: completedSession.avgHeartRate,
-          trainingLoad: Math.round(completedSession.totalDuration / 60 * 0.75),
-          notes,
-          rating,
-          splits: JSON.stringify(completedSession.laps),
-        }),
+      await addWorkout({ ...trackedWorkout(completedSession), notes, rating }, () => {
+        window.alert('Workout queued for sync.');
       });
-
-      if (response.ok) {
-        refetchWorkouts();
-        setShowSummary(false);
-        setCompletedSession(null);
-        setCompletedMetrics(null);
-      } else {
-        // Server returned error — save offline as fallback
-        try {
-          await saveOfflineWorkout({
-            id: completedSession.id,
-            tempId: completedSession.id,
-            activityType: completedSession.activityType || 'running',
-            workoutType: 'cardio',
-            startedAt: new Date(completedSession.startedAt).toISOString(),
-            completedAt: new Date().toISOString(),
-            durationMinutes: Math.round(completedSession.totalDuration / 60),
-            distanceMeters: completedSession.totalDistance,
-            caloriesBurned: completedSession.calories,
-            routeData: JSON.stringify(completedSession.points),
-            avgHeartRate: completedSession.avgHeartRate,
-            avgPace: completedSession.avgPace,
-            avgSpeed: completedSession.avgSpeed,
-            elevationGain: completedSession.elevationGain,
-            synced: false,
-            source: 'tracked',
-            version: 1,
-          } as any);
-        } catch (offlineErr) {
-        }
-        setShowSummary(false);
-      }
-    } catch (error) {
-      // Save offline as last resort
-      if (completedSession) {
-        try {
-          await saveOfflineWorkout({
-            id: completedSession.id,
-            tempId: completedSession.id,
-            activityType: completedSession.activityType || 'running',
-            workoutType: 'cardio',
-            startedAt: new Date(completedSession.startedAt).toISOString(),
-            completedAt: new Date().toISOString(),
-            durationMinutes: Math.round(completedSession.totalDuration / 60),
-            distanceMeters: completedSession.totalDistance,
-            caloriesBurned: completedSession.calories,
-            routeData: JSON.stringify(completedSession.points),
-            synced: false,
-            source: 'tracked',
-            version: 1,
-          } as any);
-        } catch { /* ignore */ }
-      }
-    } finally {
-      setIsSaving(false);
+    } catch {
+      window.alert('Couldn’t save this workout. Please try again.');
+      return;
     }
-  }, [completedSession, completedMetrics, refetchWorkouts]);
-
-  const handleDiscardWorkout = useCallback(() => {
+    void deleteOfflineWorkout(completedSession.id).catch(() => undefined);
     setShowSummary(false);
     setCompletedSession(null);
     setCompletedMetrics(null);
-  }, []);
+  }, [completedSession, addWorkout]);
+
+  const handleDiscardWorkout = useCallback(() => {
+    if (completedSession) void deleteOfflineWorkout(completedSession.id).catch(() => undefined);
+    setShowSummary(false);
+    setCompletedSession(null);
+    setCompletedMetrics(null);
+  }, [completedSession]);
 
   // Calculate map route from session points
   const routePoints = useMemo(() => {

@@ -95,6 +95,8 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Progress } from "@/components/ui/progress";
 import { Tooltip, TooltipContent, TooltipTrigger, TooltipProvider } from "@/components/ui/tooltip";
+import { trackedWorkout } from "@/lib/gps-tracking";
+import { deleteOfflineWorkout } from "@/lib/offline-storage";
 import { useApp } from "@/contexts/app-context";
 import { useWorkoutSync } from "@/hooks/use-workout-sync";
 import { useGPSTracking } from "@/hooks/use-gps-tracking";
@@ -1631,7 +1633,7 @@ export function WorkoutsPage() {
     workoutSummary: todaySummary,
     workouts,
     workoutsLoading: isLoading,
-    refetchWorkouts,
+    addWorkout, refetchWorkouts,
     latestWeight,
   } = useApp();
   
@@ -1682,22 +1684,12 @@ export function WorkoutsPage() {
   const [completedMetrics, setCompletedMetrics] = useState<MetricsSnapshot | null>(null);
   const [showGPXImport, setShowGPXImport] = useState(false);
   const [mapExpanded, setMapExpanded] = useState(false);
-  const [elapsedTime, setElapsedTime] = useState(0);
+  const elapsedTime = Math.floor(session?.totalDuration ?? 0);
   const [detectedPR, setDetectedPR] = useState<{ id: string; name: string } | null>(null);
   const [selectedWorkout, setSelectedWorkout] = useState<Workout | null>(null);
   const [workoutDetailOpen, setWorkoutDetailOpen] = useState(false);
   
   const prefersReducedMotion = useReducedMotion();
-
-  // Elapsed time counter
-  useEffect(() => {
-    if (isTracking && !isPaused && session) {
-      const interval = setInterval(() => {
-        setElapsedTime(Math.floor((Date.now() - session.startedAt) / 1000));
-      }, 1000);
-      return () => clearInterval(interval);
-    }
-  }, [isTracking, isPaused, session]);
 
   // Haptic feedback helper
   const hapticFeedback = useCallback((type: 'light' | 'medium' | 'heavy' = 'medium') => {
@@ -1725,61 +1717,36 @@ export function WorkoutsPage() {
     const finalSession = await stopTracking();
     if (finalSession) {
       setCompletedSession(finalSession);
-      setCompletedMetrics(metrics);
+      setCompletedMetrics(finalSession.finalMetrics ?? metrics);
       
-      // Check for PRs (simplified - would normally check against database)
-      if (finalSession.totalDistance > 10000) {
-        setDetectedPR({ id: 'longest_run', name: 'Longest Run' });
-      }
-      
+      setDetectedPR(null);
       setShowSummary(true);
     }
   }, [stopTracking, metrics, hapticFeedback]);
 
   const handleSaveWorkout = useCallback(async (notes?: string, rating?: number) => {
-    if (!completedSession || !completedMetrics) return;
-
+    if (!completedSession) return;
     try {
-      const response = await apiFetch("/api/workouts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          activityType: completedSession.activityType,
-          durationMinutes: Math.round(completedSession.totalDuration / 60),
-          activeDuration: Math.round(completedSession.movingTime / 60),
-          distanceMeters: Math.round(completedSession.totalDistance),
-          routeData: JSON.stringify(completedSession.points),
-          elevationGain: completedSession.elevationGain,
-          avgPace: completedSession.avgPace,
-          avgSpeed: completedSession.avgSpeed,
-          avgHeartRate: completedSession.avgHeartRate,
-          caloriesBurned: Math.round(completedSession.calories),
-          trainingLoad: Math.round(completedSession.totalDuration / 60 * 0.75),
-          notes,
-          rating,
-          splits: JSON.stringify(completedSession.laps),
-          isPR: !!detectedPR,
-          prType: detectedPR?.id || null,
-        }),
+      await addWorkout({ ...trackedWorkout(completedSession), notes, rating }, () => {
+        window.alert('Workout queued for sync.');
       });
-
-      if (response.ok) {
-        refetchWorkouts();
-        setShowSummary(false);
-        setCompletedSession(null);
-        setCompletedMetrics(null);
-        setDetectedPR(null);
-      }
-    } catch (error) {
+    } catch {
+      window.alert('Couldn’t save this workout. Please try again.');
+      return;
     }
-  }, [completedSession, completedMetrics, refetchWorkouts, detectedPR]);
+    void deleteOfflineWorkout(completedSession.id).catch(() => undefined);
+    setShowSummary(false);
+    setCompletedSession(null);
+    setCompletedMetrics(null);
+  }, [completedSession, addWorkout]);
 
   const handleDiscardWorkout = useCallback(() => {
+    if (completedSession) void deleteOfflineWorkout(completedSession.id).catch(() => undefined);
     setShowSummary(false);
     setCompletedSession(null);
     setCompletedMetrics(null);
     setDetectedPR(null);
-  }, []);
+  }, [completedSession]);
 
   const handleExportGPX = useCallback(() => {
     if (!completedSession) return;

@@ -28,18 +28,18 @@ import {
   shouldAutoPause,
   generateSessionId,
   DEFAULT_CONFIG,
+  activeSeconds, lapPace,
 } from '@/lib/gps-tracking';
 import { 
   saveOfflineWorkout, 
   getOfflineWorkout, 
   getOfflineWorkouts,
-  updateOfflineWorkout,
+  deleteOfflineWorkout,
   OfflineWorkout 
 } from '@/lib/offline-storage';
 import {
   GPSFusionEngine,
-  getGPSFusionEngine,
-  resetGPSFusionEngine,
+
   type FusedState,
   type GPSReading,
   type IMUReading,
@@ -90,7 +90,7 @@ export function useGPSTracking(
   userMaxHR?: number
 ): UseGPSTrackingReturn {
   // State
-  const [session, setSession] = useState<TrackingSession | null>(null);
+  const [session, renderSession] = useState<TrackingSession | null>(null);
   const [metrics, setMetrics] = useState<MetricsSnapshot | null>(null);
   const [isTracking, setIsTracking] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
@@ -106,9 +106,15 @@ export function useGPSTracking(
   const sessionRef = useRef<TrackingSession | null>(null);
   const isPausedRef = useRef(false);
   const configRef = useRef<TrackingConfig>(config);
-  // Keep refs in sync with state
-  sessionRef.current = session;
-  isPausedRef.current = isPaused;
+  // Sensor callbacks and Stop can run within one React batch. Always
+  // commit the new snapshot synchronously, without updater side effects.
+  const setSession = useCallback((change: React.SetStateAction<TrackingSession | null>) => {
+    const next = typeof change === 'function' ? change(sessionRef.current) : change;
+    sessionRef.current = next;
+    renderSession(next);
+  }, []);
+  const beginSegment = useRef(false);
+  const stopping = useRef(false);
   configRef.current = config;
   
   // Fusion engine for production-grade tracking
@@ -120,10 +126,10 @@ export function useGPSTracking(
   const deviceOrientationHandlerRef = useRef<((e: DeviceOrientationEvent) => void) | null>(null);
   
   // Refs for watchPosition
-  const watchIdRef = useRef<number | null>(null);
+
   const capWatchIdRef = useRef<string | null>(null); // Capacitor native watch ID
   const lastPointRef = useRef<GPSPoint | null>(null);
-  const autoPauseTimerRef = useRef<NodeJS.Timeout | null>(null);
+
   const distanceAtLastLapRef = useRef<number>(0);
   const metricsRafRef = useRef<number | null>(null); // GPS-RE-3: coalesce metrics computation
   
@@ -291,11 +297,7 @@ export function useGPSTracking(
   
   const discardIncompleteSession = useCallback(async () => {
     if (incompleteSession) {
-      // Mark as completed (discarded)
-      await updateOfflineWorkout(incompleteSession.tempId, {
-        completedAt: new Date().toISOString(),
-        notes: '[Discarded after app restart]',
-      });
+      await deleteOfflineWorkout(incompleteSession.tempId);
       setIncompleteSession(null);
     }
   }, [incompleteSession]);
@@ -342,6 +344,8 @@ export function useGPSTracking(
       lastGpsUpdateRef.current = Date.now();
       consecutiveTimeoutsRef.current = 0;
       setGpsError(null);
+      const resumed = beginSegment.current;
+      if (resumed) fused.segmentStart = true;
       setFusedState(fused);
 
       // Save position for instant map display on next app load
@@ -351,12 +355,12 @@ export function useGPSTracking(
       if (!fused.isPredicted) {
         // Auto-pause detection (using fused speed) — check BEFORE accumulating distance
         // to prevent the engine's internal distance from drifting ahead of session points.
-        if (!fused.segmentStart && currentConfig.autoPause && fused.speed < 0.3 && currentSession.points.length > 5) {
+        if (!beginSegment.current && !fused.segmentStart && currentConfig.autoPause && fused.speed < 0.3 && currentSession.points.length > 5) {
           return;
         }
 
         const point: GPSPoint = {
-          segmentStart: fused.segmentStart,
+          segmentStart: beginSegment.current || fused.segmentStart,
           lat: fused.lat,
           lon: fused.lon,
           altitude: fused.altitude,
@@ -366,6 +370,7 @@ export function useGPSTracking(
           heading: fused.heading,
         };
 
+        beginSegment.current = false;
         // Get distance from fusion engine
         const totalDistance = sessionDistanceOffset.current + engine.getTotalDistance();
 
@@ -373,7 +378,7 @@ export function useGPSTracking(
         setSession(prev => {
           if (!prev) return prev;
 
-          const replaceStart = point.segmentStart && prev.points.length === 1;
+          const replaceStart = !resumed && fused.segmentStart && prev.points.length === 1;
           const newPoints = replaceStart ? [point] : [...prev.points, point];
           point.distance = totalDistance;
 
@@ -385,9 +390,7 @@ export function useGPSTracking(
             const lapDistance = lapEndDistance - lapStartDistance;
 
             const lapStartPoint = prev.points.find(p => (p.distance || 0) >= lapStartDistance);
-            const lapDuration = lapStartPoint
-              ? (point.timestamp - lapStartPoint.timestamp) / 1000
-              : 0;
+            const lapDuration = Math.max(0, activeSeconds(prev) - prev.laps.reduce((sum, lap) => sum + lap.duration, 0));
 
             newLaps.push({
               lapNumber: newLaps.length + 1,
@@ -396,7 +399,7 @@ export function useGPSTracking(
               distance: lapDistance,
               duration: lapDuration,
               movingTime: lapDuration,
-              avgPace: lapDuration > 0 ? (lapDistance / 1000) / (lapDuration / 3600) / 60 : null,
+              avgPace: lapPace(lapDuration, lapDistance),
               avgHeartRate: null,
               elevationGain: 0,
               isAutoLap: true,
@@ -412,7 +415,7 @@ export function useGPSTracking(
             points: newPoints,
             laps: newLaps,
             totalDistance,
-            totalDuration: (Date.now() - prev.startedAt) / 1000,
+            totalDuration: activeSeconds(prev),
           };
         });
 
@@ -458,18 +461,13 @@ export function useGPSTracking(
           ...prev,
           points: newPoints,
           totalDistance: point.distance,
-          totalDuration: (Date.now() - prev.startedAt) / 1000,
+          totalDuration: activeSeconds(prev),
         };
       });
       
       lastPointRef.current = point;
     }
     
-    // Persist to offline storage every 30 seconds
-    const latestSession = sessionRef.current;
-    if (latestSession && latestSession.points.length % 30 === 0) {
-      persistSessionRef.current();
-    }
   }, []);
   
   const handleError = useCallback((error: GeolocationPositionError) => {
@@ -547,14 +545,18 @@ export function useGPSTracking(
     if (!incompleteSession) return;
     
     // Reset fusion engine to avoid inheriting stale distance/velocity from previous session
-    resetGPSFusionEngine();
-    fusionEngineRef.current = getGPSFusionEngine();
+    if (stopping.current || (sessionRef.current && sessionRef.current.status !== 'stopped')) return;
+    fusionEngineRef.current = new GPSFusionEngine();
+    lastPointRef.current = null;
     
     let points: any[] = [];
     let laps: any[] = [];
     if (incompleteSession.routeData) { try { points = JSON.parse(incompleteSession.routeData); } catch { points = []; } }
     if (incompleteSession.splits) { try { laps = JSON.parse(incompleteSession.splits); } catch { laps = []; } }
     
+    if (!Array.isArray(points)) points = [];
+    if (!Array.isArray(laps)) laps = [];
+    lastGpsUpdateRef.current = Date.now();
     const resumedSession: TrackingSession = {
       id: incompleteSession.tempId,
       activityType: incompleteSession.activityType,
@@ -564,7 +566,9 @@ export function useGPSTracking(
       status: 'active',
       isOffline: (incompleteSession as any).offlineMode || false,
       totalDistance: incompleteSession.distanceMeters || 0,
-      totalDuration: (Date.now() - new Date(incompleteSession.startedAt).getTime()) / 1000,
+      totalDuration: incompleteSession.activeDuration ?? (incompleteSession.durationMinutes ?? 0) * 60,
+      activeSince: Date.now(),
+      previousSeconds: incompleteSession.activeDuration ?? (incompleteSession.durationMinutes ?? 0) * 60,
       movingTime: 0,
       elevationGain: incompleteSession.elevationGain || 0,
       elevationLoss: incompleteSession.elevationLoss || 0,
@@ -575,77 +579,20 @@ export function useGPSTracking(
       avgCadence: incompleteSession.avgCadence,
     };
     
+    beginSegment.current = points.length > 0;
+    lastGpsUpdateRef.current = Date.now();
+    distanceAtLastLapRef.current = laps.reduce((sum, lap) => sum + (lap.distance || 0), 0);
     sessionDistanceOffset.current = resumedSession.totalDistance;
     sessionRef.current = resumedSession;
     isPausedRef.current = false;
     setFusedState(null);
+    setIsPaused(false);
     setSession(resumedSession);
     setIsTracking(true);
     setIncompleteSession(null);
     setGpsError(null);
     
-    // ── Capacitor native path ──────────────────────────────
-    if (isNative) {
-      try {
-        const { Geolocation } = await import('@capacitor/geolocation');
-        const perms = await Geolocation.requestPermissions();
-        if (perms.location !== 'denied') {
-          const capWatchId = await Geolocation.watchPosition(
-            {
-              enableHighAccuracy: true,
-              timeout: 30000, // 30 seconds for GPS acquisition (mobile)
-              maximumAge: 0,
-              interval: 1000,
-              minimumUpdateInterval: 1000,
-            },
-            (position, err) => {
-              if (err) {
-                setGpsError('GPS unavailable. Check precise location and device location settings.');
-                return;
-              }
-              if (position) {
-                const webPosition = {
-                  coords: {
-                    latitude: position.coords.latitude,
-                    longitude: position.coords.longitude,
-                    accuracy: position.coords.accuracy,
-                    altitude: position.coords.altitude,
-                    altitudeAccuracy: position.coords.altitudeAccuracy,
-                    heading: position.coords.heading,
-                    speed: position.coords.speed,
-                  },
-                  timestamp: position.timestamp,
-                } as GeolocationPosition;
-                handlePosition(webPosition);
-              }
-            }
-          );
-          capWatchIdRef.current = capWatchId;
-          await requestWakeLock();
-          capVibrate('medium').catch(() => {});
-          return;
-        }
-      } catch (e) {
-      }
-    }
-    
-    // ── Web fallback ───────────────────────────────────────
-    if (navigator.geolocation) {
-      watchIdRef.current = navigator.geolocation.watchPosition(
-        handlePosition,
-        handleError,
-        {
-          enableHighAccuracy: true,
-          timeout: 30000, // 30 seconds for GPS acquisition (web)
-          maximumAge: 0,
-        }
-      );
-    }
-    
-    
-    // Haptic feedback
-    capVibrate('medium').catch(() => {});
-  }, [incompleteSession, handlePosition, handleError, requestWakeLock]);
+  }, [incompleteSession, setSession]);
   
   // ═══════════════════════════════════════════════════════════════
   // Session Persistence
@@ -654,7 +601,7 @@ export function useGPSTracking(
   const persistSession = useCallback(async () => {
     // Use sessionRef to get latest session data (avoids stale closure)
     const currentSession = sessionRef.current;
-    if (!currentSession) return;
+    if (!currentSession || currentSession.status === 'stopped' || stopping.current) return;
     
     const offlineWorkout = {
       id: currentSession.id,
@@ -662,7 +609,8 @@ export function useGPSTracking(
       activityType: currentSession.activityType,
       workoutType: 'cardio',
       startedAt: new Date(currentSession.startedAt).toISOString(),
-      completedAt: currentSession.status === 'stopped' ? new Date().toISOString() : null,
+      completedAt: null,
+      activeDuration: Math.floor(activeSeconds(currentSession)),
       durationMinutes: Math.round(currentSession.totalDuration / 60),
       distanceMeters: currentSession.totalDistance,
       caloriesBurned: currentSession.calories,
@@ -694,10 +642,19 @@ export function useGPSTracking(
     }
   }, []); // GPS-SS-1: uses isOfflineRef to avoid stale closure
   
-  // Ref to persistSession so handlePosition can call it without stale closure
-  const persistSessionRef = useRef(persistSession);
-  persistSessionRef.current = persistSession;
-  
+  // Checkpoint on a schedule, not on every state change or stale cleanup.
+  useEffect(() => {
+    if (!isTracking) return;
+    const save = () => { void persistSession(); };
+    const timer = setInterval(save, 30000);
+    window.addEventListener('pagehide', save);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('pagehide', save);
+      save();
+    };
+  }, [isTracking, persistSession]);
+
   // ═══════════════════════════════════════════════════════════════
   // Metrics Update
   // ═══════════════════════════════════════════════════════════════
@@ -720,7 +677,7 @@ export function useGPSTracking(
       
       // Update session with computed metrics
       setSession(prev => {
-        if (!prev) return prev;
+        if (!prev || prev.points !== session.points || prev.status === 'stopped') return prev;
         return {
           ...prev,
           movingTime: newMetrics.movingTime,
@@ -749,24 +706,9 @@ export function useGPSTracking(
   useEffect(() => {
     if (!isTracking || isPaused || !session) return;
     
-    // Update totalDuration immediately from wall clock
-    const startedAt = session.startedAt;
-    setSession(prev => {
-      if (!prev || prev.startedAt !== startedAt) return prev;
-      const wallClockDuration = (Date.now() - startedAt) / 1000;
-      if (Math.abs(wallClockDuration - prev.totalDuration) < 0.5) return prev; // skip no-op
-      return { ...prev, totalDuration: wallClockDuration };
-    });
-    
-    // Tick every second to keep timer alive
-    const interval = setInterval(() => {
-      setSession(prev => {
-        if (!prev) return prev;
-        const wallClockDuration = (Date.now() - prev.startedAt) / 1000;
-        return { ...prev, totalDuration: wallClockDuration };
-      });
-    }, 1000);
-    
+    const tick = () => setSession(prev => prev?.status === 'active'
+      ? { ...prev, totalDuration: activeSeconds(prev) } : prev);
+    const interval = setInterval(tick, 1000);
     return () => clearInterval(interval);
   }, [isTracking, isPaused, session?.startedAt]);
   
@@ -842,8 +784,9 @@ export function useGPSTracking(
     lastGpsUpdateRef.current = Date.now();
     
     // Initialize fusion engine
-    resetGPSFusionEngine();
-    fusionEngineRef.current = getGPSFusionEngine();
+    if (stopping.current || (sessionRef.current && sessionRef.current.status !== 'stopped')) return;
+    fusionEngineRef.current = new GPSFusionEngine();
+    lastPointRef.current = null;
     
 
     
@@ -868,6 +811,7 @@ export function useGPSTracking(
       avgCadence: null,
     };
     
+    beginSegment.current = false;
     sessionDistanceOffset.current = newSession.totalDistance;
     sessionRef.current = newSession;
     isPausedRef.current = false;
@@ -884,148 +828,97 @@ export function useGPSTracking(
     setConfig(prev => ({ ...prev, activityType }) as any);
     
     
-    // Start IMU listeners for sensor fusion
-    startIMUListeners();
-    
-    // ── Capacitor native path ──────────────────────────────
-    if (isNative) {
-      try {
-        const { Geolocation } = await import('@capacitor/geolocation');
-        
-        // Request permission on native
-        const perms = await Geolocation.requestPermissions();
-        if (perms.location === 'denied') {
-          setGpsError('Location permission denied. Please enable location access.');
-          setIsTracking(false);
-          return;
-        }
-        
-        const capWatchId = await Geolocation.watchPosition(
-          {
-            enableHighAccuracy: true, // Always high accuracy for fusion
-            timeout: 30000, // 30 seconds for GPS acquisition (mobile)
-            maximumAge: 0, // Always get fresh data
-            interval: 1000,
-            minimumUpdateInterval: 1000, // Update every second
-          },
-          (position, err) => {
-            if (err) {
-              setGpsError('GPS unavailable. Check precise location and device location settings.');
-              return;
-            }
-            if (position) {
-              // Convert Capacitor position to web GeolocationPosition format
-              const webPosition = {
-                coords: {
-                  latitude: position.coords.latitude,
-                  longitude: position.coords.longitude,
-                  accuracy: position.coords.accuracy,
-                  altitude: position.coords.altitude,
-                  altitudeAccuracy: position.coords.altitudeAccuracy,
-                  heading: position.coords.heading,
-                  speed: position.coords.speed,
-                },
-                timestamp: position.timestamp,
-              } as GeolocationPosition;
-              handlePosition(webPosition);
-            }
+  }, [isOffline, setSession]);
+
+  // A single subscription handles both new and restored sessions.
+  // Stop, pause and unmount invalidate callbacks even while native
+  // permission or the asynchronous watch ID is still pending.
+  useEffect(() => {
+    if (!isTracking || isPaused) return;
+    let cancelled = false;
+    let nativeId: string | null = null;
+    let webId: number | null = null;
+    const receive = (position: GeolocationPosition) => {
+      if (!cancelled && !stopping.current) handlePosition(position);
+    };
+    const options = { enableHighAccuracy: true, timeout: 30000, maximumAge: 0 };
+    const connect = async () => {
+      if (isNative) {
+        try {
+          const { Geolocation } = await import('@capacitor/geolocation');
+          if (cancelled) return;
+          const perms = await Geolocation.requestPermissions();
+          if (cancelled) return;
+          if (perms.location === 'denied') {
+            setGpsError('Location permission denied. Enable precise location in Settings.');
+            return;
           }
-        );
-        capWatchIdRef.current = capWatchId;
-        
-        // GPS-FIX: Removed low-accuracy getCurrentPosition call.
-        // Previously used enableHighAccuracy: false + maximumAge: 30000 which returned
-        // cell-tower positions up to several kilometers off. This poisoned the Kalman
-        // filter reference point, causing all subsequent positions to appear offset.
-        // watchPosition with enableHighAccuracy: true above handles the real GPS fix.
-        
-        return; // Exit early for native path
-      } catch {
-        // Fall back to web geolocation
+          const id = await Geolocation.watchPosition(
+            { ...options, interval: 1000, minimumUpdateInterval: 1000 },
+            (position, err) => {
+              if (cancelled) return;
+              if (err) setGpsError('GPS unavailable. Check location settings.');
+              else if (position) receive(position as GeolocationPosition);
+            });
+          if (cancelled) await Geolocation.clearWatch({ id });
+          else nativeId = capWatchIdRef.current = id;
+          return;
+        } catch { /* use the web provider when native registration fails */ }
       }
-    }
-    
-    // ── Web fallback ───────────────────────────────────────
-    if (navigator.geolocation) {
-      watchIdRef.current = navigator.geolocation.watchPosition(
-        handlePosition,
-        handleError,
-        {
-          enableHighAccuracy: true, // Always high accuracy for fusion
-          timeout: 30000, // 30 seconds for GPS acquisition (web)
-          maximumAge: 0, // Always get fresh data
-        }
-      );
-      
-      // GPS-FIX: Removed low-accuracy getCurrentPosition call.
-      // Previously used enableHighAccuracy: false which returned cell-tower
-      // positions (can be km off), poisoning the Kalman filter reference.
-      // watchPosition above handles the initial high-accuracy GPS fix.
-    } else {
-      setGpsError('Geolocation not supported. Timer-only mode.');
-    }
-  }, [isOffline, config.lowPowerMode, handlePosition, handleError, requestWakeLock]);
-  
+      if (cancelled) return;
+      if (!navigator.geolocation) {
+        setGpsError('Geolocation not supported. Timer-only mode.');
+        return;
+      }
+      webId = navigator.geolocation.watchPosition(receive, error => {
+        if (!cancelled) handleError(error);
+      }, options);
+    };
+    startIMUListeners();
+    void connect().catch(() => { if (!cancelled) setGpsError('Cannot start location tracking.'); });
+    return () => {
+      cancelled = true;
+      stopIMUListeners();
+      if (webId !== null) navigator.geolocation.clearWatch(webId);
+      const id = nativeId;
+      if (id !== null) {
+        capWatchIdRef.current = null;
+        void import('@capacitor/geolocation').then(({ Geolocation }) =>
+          Geolocation.clearWatch({ id })).catch(() => {});
+      }
+    };
+  }, [isTracking, isPaused, session?.id, handlePosition, handleError, startIMUListeners, stopIMUListeners]);
+
   const pauseTracking = useCallback(() => {
-    if (!session) return;
-    
-    setSession(prev => prev ? { ...prev, status: 'paused' } : null);
+    const active = sessionRef.current;
+    if (active?.status !== 'active' || stopping.current) return;
+    isPausedRef.current = true;
+    setSession({ ...active, status: 'paused', totalDuration: activeSeconds(active), activeSince: null });
     setIsPaused(true);
-    
-    // Haptic feedback
+    void persistSession();
     capVibrate('light').catch(() => {});
-  }, [session]);
-  
+  }, [setSession, persistSession]);
+
   const resumeTracking = useCallback(() => {
-    if (!session) return;
-    
-    setSession(prev => prev ? { ...prev, status: 'active' } : null);
+    const paused = sessionRef.current;
+    if (paused?.status !== 'paused' || stopping.current) return;
+    fusionEngineRef.current?.reset();
+    beginSegment.current = paused.points.length > 0;
+    sessionDistanceOffset.current = paused.totalDistance;
+    lastGpsUpdateRef.current = Date.now();
+    isPausedRef.current = false;
+    setSession({ ...paused, status: 'active', previousSeconds: paused.totalDuration, activeSince: Date.now() });
     setIsPaused(false);
-    lastGpsUpdateRef.current = Date.now(); // Reset watchdog timestamp to prevent false GPS lost error
-    
-    // Haptic feedback
     capVibrate('light').catch(() => {});
-  }, [session]);
-  
+  }, [setSession]);
+
   const stopTracking = useCallback(async (): Promise<TrackingSession | null> => {
-    // Use sessionRef to get the latest session data (avoids stale closure)
     const currentSession = sessionRef.current;
-    if (!currentSession) return null;
-    
-    // Clear any GPS errors - we're stopping tracking
+    if (!currentSession || currentSession.status === 'stopped' || stopping.current) return null;
+    stopping.current = true;
+    const stoppedAt = Date.now();
     setGpsError(null);
-    
-    // GPS-MEM-3: Clear auto-pause timer
-    if (autoPauseTimerRef.current) {
-      clearTimeout(autoPauseTimerRef.current);
-      autoPauseTimerRef.current = null;
-    }
-    
-    // Stop fusion engine interpolation
-    if (fusionEngineRef.current) {
-      fusionEngineRef.current.stopInterpolation();
-    }
-    
-    // Stop IMU listeners
-    stopIMUListeners();
-    
-    // Stop watching position (Capacitor native)
-    if (capWatchIdRef.current !== null) {
-      try {
-        const { Geolocation } = await import('@capacitor/geolocation');
-        await Geolocation.clearWatch({ id: capWatchIdRef.current });
-      } catch {
-        // Ignore errors during cleanup
-      }
-      capWatchIdRef.current = null;
-    }
-    
-    // Stop watching position (Web)
-    if (watchIdRef.current !== null && navigator.geolocation) {
-      navigator.geolocation.clearWatch(watchIdRef.current);
-      watchIdRef.current = null;
-    }
-    
+
     // The engine history is a rolling 100-fix buffer, not the entire run.
     const finalPoints = currentSession.points;
 
@@ -1040,7 +933,9 @@ export function useGPSTracking(
       ...currentSession,
       points: finalPoints,
       status: 'stopped',
-      totalDuration: (Date.now() - currentSession.startedAt) / 1000,
+      stoppedAt,
+      finalMetrics: { ...finalMetrics, duration: activeSeconds(currentSession, stoppedAt) },
+      totalDuration: activeSeconds(currentSession, stoppedAt),
       movingTime: finalMetrics.movingTime,
       totalDistance: finalDistance,
       elevationGain: finalMetrics.elevationGain,
@@ -1063,8 +958,9 @@ export function useGPSTracking(
       activityType: completedSession.activityType,
       workoutType: 'cardio',
       startedAt: new Date(completedSession.startedAt).toISOString(),
-      completedAt: new Date().toISOString(),
-      durationMinutes: Math.round(completedSession.totalDuration / 60),
+      completedAt: new Date(stoppedAt).toISOString(),
+      activeDuration: Math.floor(completedSession.totalDuration),
+      durationMinutes: Math.ceil(completedSession.totalDuration / 60),
       distanceMeters: completedSession.totalDistance,
       caloriesBurned: completedSession.calories,
       routeData: JSON.stringify(completedSession.points),
@@ -1097,6 +993,7 @@ export function useGPSTracking(
     // Haptic feedback
     capVibrate('heavy').catch(() => {});
     
+    stopping.current = false;
     return completedSession;
   }, [userWeight, userMaxHR]); // GPS-SS-1: uses isOfflineRef
   
@@ -1113,10 +1010,8 @@ export function useGPSTracking(
       ? session.points.find(p => (p.distance || 0) >= lapStartDistance)
       : session.points[0];
     
-    const lapDuration = lapStartPoint 
-      ? (lastPoint.timestamp - lapStartPoint.timestamp) / 1000 
-      : session.totalDuration;
-    
+    const lapDuration = Math.max(0, activeSeconds(session) - session.laps.reduce((sum, lap) => sum + lap.duration, 0));
+
     const newLap: LapData = {
       lapNumber: session.laps.length + 1,
       startTime: lapStartPoint?.timestamp || session.startedAt,
@@ -1129,9 +1024,7 @@ export function useGPSTracking(
           p.timestamp <= lastPoint.timestamp
         )
       ),
-      avgPace: lapDuration > 0 && lapDistance > 0 
-        ? (lapDistance / 1000) / (lapDuration / 3600) / 60 
-        : null,
+      avgPace: lapPace(lapDuration, lapDistance),
       avgHeartRate: null,
       elevationGain: 0,
       isAutoLap: false,
@@ -1169,28 +1062,6 @@ export function useGPSTracking(
         fusionEngineRef.current.stopInterpolation();
         fusionEngineRef.current = null;
       }
-      // Stop IMU listeners
-      stopIMUListeners();
-      // Clear Capacitor GPS watcher (mobile)
-      if (capWatchIdRef.current !== null) {
-        const id = capWatchIdRef.current;
-        import('@capacitor/geolocation').then(({ Geolocation }) => {
-          Geolocation.clearWatch({ id });
-        }).catch(() => {});
-        capWatchIdRef.current = null;
-      }
-      // Clear Web GPS watcher
-      if (watchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
-        navigator.geolocation.clearWatch(watchIdRef.current);
-      }
-      // Clear auto-pause timer
-      if (autoPauseTimerRef.current) {
-        clearTimeout(autoPauseTimerRef.current);
-      }
-      // Clear GPS watchdog (GPS-006 fix)
-      if (gpsWatchdogRef.current) {
-        clearInterval(gpsWatchdogRef.current);
-      }
       // Release wake lock (GPS-001 fix)
       releaseWakeLock();
       // Remove permission status listener (GPS-003 fix: proper cleanup)
@@ -1222,19 +1093,10 @@ export function useGPSTracking(
     };
   }, [session, isTracking, persistSession]);
   
-  // Persist on unmount
-  useEffect(() => {
-    return () => {
-      if (session && isTracking) {
-        persistSession();
-      }
-    };
-  }, [session, isTracking, persistSession]);
-  
   return {
     // State
     session,
-    metrics,
+    metrics: metrics && session ? { ...metrics, duration: session.totalDuration } : metrics,
     isTracking,
     isPaused,
     isOffline,

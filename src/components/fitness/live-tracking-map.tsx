@@ -565,40 +565,19 @@ export function LiveTrackingMap({
   const isTrackingRef = useRef(isTracking);
   useEffect(() => { isTrackingRef.current = isTracking; }, [isTracking]);
 
-  // Local timer state for fullscreen mode - keeps duration ticking even when parent doesn't re-render
-  const trackingStartRef = useRef<number | null>(null);
-  const [localDuration, setLocalDuration] = useState(0);
   const [localSpeed, setLocalSpeed] = useState<number>(0);
   const [localElevation, setLocalElevation] = useState<number | undefined>(undefined);
   // Track local elevation gain (derived from altitude readings)
   const lastAltitudeRef = useRef<number | undefined>(undefined);
   const [localElevationGain, setLocalElevationGain] = useState<number>(0);
 
-  // Anchor the wall-clock timer when tracking state changes
-  // FIX: Don't gate behind totalDuration > 0 — use Date.now() when totalDuration is 0
   useEffect(() => {
-    if (isTracking && !isPaused) {
-      if (totalDuration > 0) {
-        trackingStartRef.current = Date.now() - (totalDuration * 1000);
-      } else {
-        // Just started — anchor to now so timer begins ticking immediately
-        trackingStartRef.current = Date.now();
-      }
-    } else {
-      trackingStartRef.current = null;
-    }
-  }, [isTracking, isPaused, totalDuration]);
-
-  useEffect(() => {
-    if (!isTracking || isPaused || !trackingStartRef.current) return;
-    const startRef = trackingStartRef.current; // capture for closure
+    if (!isTracking || isPaused) return;
     const interval = setInterval(() => {
-      const elapsed = (Date.now() - startRef) / 1000;
-      setLocalDuration(Math.max(0, elapsed));
       // Also read live speed/elevation from fusion engine
       if (fusionEngineRef?.current) {
         try {
-          const state = fusionEngineRef.current.getInterpolatedState();
+          const state = fusionEngineRef.current.getCurrentState();
           if (state) {
             setLocalSpeed(state.speed || 0);
             setLocalElevation(state.altitude || undefined);
@@ -1509,7 +1488,7 @@ export function LiveTrackingMap({
           speed={localSpeed}
           elevation={localElevation}
           distance={totalDistance}
-          duration={localDuration || totalDuration}
+          duration={totalDuration}
           elevationGain={elevationGain || localElevationGain || 0}
           calories={calories}
           heading={userPosition?.heading}
@@ -1628,7 +1607,7 @@ export function LiveTrackingMap({
                   : '0 2px 8px rgba(255,255,255,0.9), 0 1px 3px rgba(255,255,255,0.7), 0 0 1px rgba(0,0,0,0.3)',
               }}
             >
-              {formatDuration(localDuration || totalDuration)}
+              {formatDuration(totalDuration)}
             </div>
           </div>
           

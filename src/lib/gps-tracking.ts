@@ -26,6 +26,10 @@ export interface GPSPoint {
 }
 
 export interface TrackingSession {
+  activeSince?: number | null;
+  previousSeconds?: number;
+  stoppedAt?: number;
+  finalMetrics?: MetricsSnapshot;
   id: string;
   activityType: string;
   startedAt: number;
@@ -44,6 +48,17 @@ export interface TrackingSession {
   calories: number;
   avgHeartRate: number | null;
   avgCadence: number | null;
+}
+
+// Wall-clock timestamps never change. Only the current active interval
+// advances elapsed time, including when a browser throttles its timer.
+export function activeSeconds(session: TrackingSession, now = Date.now()): number {
+  if (session.status !== 'active') return session.totalDuration;
+  return (session.previousSeconds ?? 0) + Math.max(0, now - (session.activeSince ?? session.startedAt)) / 1000;
+}
+
+export function lapPace(seconds: number, meters: number): number | null {
+  return seconds > 0 && meters > 0 ? seconds / 60 / (meters / 1000) : null;
 }
 
 export interface LapData {
@@ -422,7 +437,7 @@ export function shouldAutoPause(
  */
 export function calculateMovingTime(
   points: GPSPoint[],
-  pauseThreshold: number = 2 // m/s threshold for "moving"
+  pauseThreshold: number = 0.3 // m/s threshold for "moving"
 ): number {
   if (points.length < 2) return 0;
   
@@ -437,6 +452,7 @@ export function calculateMovingTime(
     
     // Check if moving (either by speed or distance)
     const distance = haversineDistance(prev.lat, prev.lon, curr.lat, curr.lon);
+    if (timeDiff <= 0) continue;
     const speed = distance / timeDiff;
     
     if (speed > pauseThreshold) {
@@ -481,6 +497,7 @@ export function generateGPX(
 `;
   
   for (const point of points) {
+    if (point.segmentStart && point !== points[0]) gpx += '    </trkseg>\n    <trkseg>\n';
     const time = new Date(point.timestamp).toISOString();
     gpx += `      <trkpt lat="${point.lat}" lon="${point.lon}">
         <time>${time}</time>`;
@@ -616,6 +633,13 @@ function escapeXml(str: string): string {
 export function calculateTotalDistance(points: GPSPoint[]): number {
   if (points.length < 2) return 0;
   
+  // Recorded points already have filtered cumulative distance. Re-summing
+  // altitude jitter here previously changed the result when pressing Stop.
+  const first = points[0].distance;
+  const last = points[points.length - 1].distance;
+  if (first === 0 && last != null && Number.isFinite(last) && last >= 0 &&
+      points.every((p, i) => p.distance != null && Number.isFinite(p.distance) &&
+        (!i || p.distance >= points[i - 1].distance!))) return last;
   let distance = 0;
   for (let i = 1; i < points.length; i++) {
     const prev = points[i - 1];
@@ -721,25 +745,23 @@ export function calculateAllMetrics(
   let lastKmTime: number | null = null;
   
   if (distance >= 1000) {
-    // Find the points that make up the last km
-    let distFromEnd = 0;
-    let lastKmStartIdx = points.length - 1;
-    
-    for (let i = points.length - 1; i > 0; i--) {
+    let remaining = 1000;
+    let seconds = 0;
+    for (let i = points.length - 1; i > 0 && remaining > 0; i--) {
       const curr = points[i];
-      if (curr.segmentStart) continue;
       const prev = points[i - 1];
-      distFromEnd += haversineDistance(prev.lat, prev.lon, curr.lat, curr.lon);
-      
-      if (distFromEnd >= 1000) {
-        lastKmStartIdx = i - 1;
-        break;
-      }
+      if (curr.segmentStart) continue;
+      const meters = curr.distance != null && prev.distance != null
+        ? curr.distance - prev.distance
+        : haversineDistance(prev.lat, prev.lon, curr.lat, curr.lon);
+      const elapsed = (curr.timestamp - prev.timestamp) / 1000;
+      if (meters <= 0 || elapsed <= 0) continue;
+      seconds += elapsed * Math.min(1, remaining / meters);
+      remaining -= meters;
     }
-    
-    if (lastKmStartIdx > 0) {
-      lastKmTime = (points[points.length - 1].timestamp - points[lastKmStartIdx].timestamp) / 1000;
-      lastKmPace = speedToPace(1000 / lastKmTime);
+    if (remaining <= 0 && seconds > 0) {
+      lastKmTime = seconds;
+      lastKmPace = speedToPace(1000 / seconds);
     }
   }
   
@@ -796,3 +818,27 @@ export function formatDistance(meters: number, unit: 'km' | 'mi' = 'km'): string
 }
 
 export { DEFAULT_CONFIG };
+
+export function trackedWorkout(session: TrackingSession) {
+  return {
+    activityType: session.activityType,
+    workoutType: 'cardio',
+    source: 'tracked',
+    startedAt: new Date(session.startedAt).toISOString(),
+    completedAt: new Date(session.stoppedAt ?? Date.now()).toISOString(),
+    durationMinutes: Math.max(1, Math.ceil(session.totalDuration / 60)),
+    activeDuration: Math.floor(session.totalDuration),
+    distanceMeters: session.totalDistance,
+    caloriesBurned: Math.round(session.calories),
+    avgPace: session.avgPace,
+    avgHeartRate: session.avgHeartRate == null ? null : Math.round(session.avgHeartRate),
+    avgSpeed: session.avgSpeed,
+    elevationGain: session.elevationGain,
+    elevationLoss: session.elevationLoss,
+    splits: session.laps.length ? session.laps : null,
+    routeData: session.points.length ? {
+      points: session.points.map(({ lat, lon, altitude, segmentStart, timestamp, heartRate, speed }) =>
+        ({ lat, lon, elevation: altitude, segmentStart, timestamp, heartRate, speed })),
+    } : null,
+  };
+}

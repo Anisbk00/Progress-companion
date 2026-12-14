@@ -499,10 +499,11 @@ export async function saveOfflineWorkout(workout: OfflineWorkout): Promise<Offli
         const transaction = db.transaction([STORES.WORKOUTS], 'readwrite');
         const store = transaction.objectStore(STORES.WORKOUTS);
         const request = store.put(workout);
-        request.onsuccess = () => resolve(workout);
+        transaction.oncomplete = () => resolve(workout);
+        transaction.onabort = () => reject(transaction.error ?? new Error('Workout save aborted'));
         request.onerror = () => reject(new Error('Failed to save workout'));
       });
-    }, workout);
+    });
   });
 }
 

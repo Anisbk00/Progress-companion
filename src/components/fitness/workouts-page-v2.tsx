@@ -41,12 +41,13 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { Tooltip, TooltipContent, TooltipTrigger, TooltipProvider } from "@/components/ui/tooltip";
+import { trackedWorkout } from "@/lib/gps-tracking";
 import { useApp } from "@/contexts/app-context";
 import { useSupabaseAuth } from "@/lib/supabase/auth-context";
 import { useGPSTracking } from "@/hooks/use-gps-tracking";
 import { usePhotoCapture, WorkoutPhoto } from "@/hooks/use-photo-capture";
 import { useHeartRateMonitor } from "@/hooks/use-heart-rate-monitor";
-import { useBackgroundGPS } from "@/hooks/use-background-gps";
+import { deleteOfflineWorkout } from "@/lib/offline-storage";
 import {
   formatDuration, formatDistance, formatPace, formatSpeed,
   MetricsSnapshot, GPSPoint, TrackingSession, generateGPX,
@@ -1041,12 +1042,12 @@ function WorkoutHistorySection() {
       durationMinutes: w.durationMinutes ?? null,
       activeDuration: w.activeDuration ?? null,
       distanceMeters: w.distanceMeters ?? null,
-      routeData: null, // Lazy-loaded when detail sheet opens
-      elevationGain: null,
-      elevationLoss: null,
+      routeData: w.routeData ?? null,
+      elevationGain: w.elevationGain ?? null,
+      elevationLoss: w.elevationLoss ?? null,
       avgPace: w.avgPace ?? null,
       maxPace: null,
-      avgSpeed: null,
+      avgSpeed: w.avgSpeed ?? null,
       maxSpeed: null,
       avgHeartRate: w.avgHeartRate ?? null,
       maxHeartRate: w.maxHeartRate ?? null,
@@ -1064,7 +1065,10 @@ function WorkoutHistorySection() {
   [contextWorkouts]);
 
   // Lazy-load route_data only when a workout detail is opened
+  const detailRequest = useRef(0);
   const handleWorkoutSelect = useCallback(async (workout: Workout) => {
+    const request = ++detailRequest.current;
+    setIsLoadingDetail(false);
     setSelectedWorkout(workout);
     if (!workout.routeData || !workout.photoUrls) {
       setIsLoadingDetail(true);
@@ -1072,9 +1076,14 @@ function WorkoutHistorySection() {
         const response = await apiFetch(`/api/workouts?id=${workout.id}`);
         if (response.ok) {
           const data = await response.json();
-          if (data.workout) {
-            setSelectedWorkout(prev => prev ? {
+          if (data.workout && request === detailRequest.current) {
+            setSelectedWorkout(prev => prev?.id === workout.id ? {
               ...prev,
+              avgSpeed: data.workout.avg_speed ?? prev.avgSpeed,
+              maxSpeed: data.workout.max_speed ?? prev.maxSpeed,
+              elevationGain: data.workout.elevation_gain ?? prev.elevationGain,
+              elevationLoss: data.workout.elevation_loss ?? prev.elevationLoss,
+              splits: data.workout.splits ?? prev.splits,
               routeData: data.workout.route_data ?? prev.routeData,
               photoUrls: data.workout.photo_urls ?? data.workout.photos ?? prev.photoUrls,
             } : prev);
@@ -1083,7 +1092,7 @@ function WorkoutHistorySection() {
       } catch {
         // Detail fetch failed — sheet shows without map/photos
       } finally {
-        setIsLoadingDetail(false);
+        if (request === detailRequest.current) setIsLoadingDetail(false);
       }
     }
   }, []);
@@ -1691,7 +1700,7 @@ export function WorkoutsPage() {
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'offline-saved' | 'error'>('idle');
   const [showOfflineBanner, setShowOfflineBanner] = useState(false);
   const [isLocked, setIsLocked] = useState(false);
-  const [elapsedTime, setElapsedTime] = useState(0);
+  const saving = useRef(false);
   const [showCamera, setShowCamera] = useState(false);
   const [mapFullscreen, setMapFullscreen] = useState(false);
 
@@ -1764,28 +1773,7 @@ export function WorkoutsPage() {
     disconnect: disconnectHR,
   } = useHeartRateMonitor();
 
-  const {
-    isTracking: isBackgroundTracking,
-    trackingState,
-    activityState,
-    startBackgroundTracking,
-    stopBackgroundTracking,
-  } = useBackgroundGPS();
-
-  // Timer - depends on session.startedAt (a constant number), NOT the session object,
-  // so the interval isn't destroyed/recreated on every GPS update
-  useEffect(() => {
-    let interval: NodeJS.Timeout | null = null;
-    if (isTracking && !isPaused && session?.startedAt) {
-      const startedAt = session.startedAt;
-      interval = setInterval(() => {
-        setElapsedTime(Math.floor((Date.now() - startedAt) / 1000));
-      }, 1000);
-    }
-    return () => {
-      if (interval) clearInterval(interval);
-    };
-  }, [isTracking, isPaused, session?.startedAt]);
+  const elapsedTime = Math.floor(completedSession?.totalDuration ?? session?.totalDuration ?? 0);
 
   // Start workout
   const handleStart = useCallback(async () => {
@@ -1818,89 +1806,37 @@ export function WorkoutsPage() {
       locationGuard.dismiss();
     }
     await startTracking(selectedActivity);
-    startBackgroundTracking();
-    setElapsedTime(0);
-  }, [selectedActivity, startTracking, startBackgroundTracking, locationGuard]);
+  }, [selectedActivity, startTracking, locationGuard]);
 
   // Stop workout
   const handleStop = useCallback(async () => {
     const completed = await stopTracking();
-    stopBackgroundTracking();
     if (completed) {
       // Force unlock scroll before showing post-workout screen
       forceUnlockScroll();
       setCompletedSession(completed);
       setShowPostWorkout(true);
     }
-  }, [stopTracking, stopBackgroundTracking]);
+  }, [stopTracking]);
 
   // Save workout
   const handleSave = useCallback(async () => {
-    if (!completedSession) return;
-
-    // Check if offline
-    const offline = !navigator.onLine;
-    setShowOfflineBanner(offline);
-
-    if (offline) {
-      // Workout is already saved to offline storage by stopTracking()
-      // Just show confirmation and close
-      setSaveStatus('offline-saved');
-      const t1 = setTimeout(() => {
-        forceUnlockScroll();
-        setShowPostWorkout(false);
-        setCompletedSession(null);
-        clearPhotos();
-        setNotes('');
-        setRating(null);
-        setElapsedTime(0);
-        setSaveStatus('idle');
-      }, 2000);
-      saveTimeoutsRef.current.push(t1);
-      return;
-    }
-
+    if (!completedSession || saving.current) return;
+    saving.current = true;
+    let queued = false;
+    setShowOfflineBanner(!navigator.onLine);
     setSaveStatus('saving');
     try {
-      // Prepare route data from session points
-      const routeDataForDb = completedSession.points.length > 0 ? {
-        points: completedSession.points.map(p => ({
-          lat: p.lat,
-          lon: p.lon,
-          elevation: p.altitude,
-          segmentStart: p.segmentStart,
-          timestamp: p.timestamp,
-          heartRate: p.heartRate,
-          speed: p.speed,
-        }))
-      } : null;
-
-      // Prepare photo URLs (base64 data URLs)
-      const photoUrls = photos.length > 0 ? photos.map(p => p.dataUrl) : null;
-
       await addWorkout({
-        activityType: completedSession.activityType,
-        workoutType: 'cardio',
-        name: `${getActivityNameById(completedSession.activityType, t)}`,
-        startedAt: new Date(completedSession.startedAt).toISOString(),
-        completedAt: new Date(completedSession.startedAt + completedSession.totalDuration * 1000).toISOString(),
-        durationMinutes: Math.ceil(elapsedTime / 60) || 1,
-        activeDuration: elapsedTime, // exact duration in seconds
-        distanceMeters: completedSession.totalDistance,
-        caloriesBurned: completedSession.calories,
-        avgPace: completedSession.avgPace,
-        avgHeartRate: completedSession.avgHeartRate || 0,
-        maxHeartRate: hrStats?.max || 0,
-        avgSpeed: completedSession.avgSpeed,
-        elevationGain: completedSession.elevationGain,
-        elevationLoss: completedSession.elevationLoss,
-        routeData: routeDataForDb,
-        photos: photoUrls,
+        ...trackedWorkout(completedSession),
+        name: getActivityNameById(completedSession.activityType, t),
+        maxHeartRate: hrStats?.max || null,
+        photos: photos.length ? photos.map(p => p.dataUrl) : null,
         notes: notes,
         rating: rating,
-        source: 'manual',
-      });
-      setSaveStatus('saved');
+      }, () => { queued = true; });
+      void deleteOfflineWorkout(completedSession.id).catch(() => undefined);
+      setSaveStatus(queued ? 'offline-saved' : 'saved');
       const t2 = setTimeout(() => {
         forceUnlockScroll();
         setShowPostWorkout(false);
@@ -1908,37 +1844,28 @@ export function WorkoutsPage() {
         clearPhotos();
         setNotes('');
         setRating(null);
-        setElapsedTime(0);
+        saving.current = false;
         setSaveStatus('idle');
       }, 1500);
       saveTimeoutsRef.current.push(t2);
-    } catch (err) {
-      // Save failed (could be network) — workout is already in offline storage
-      setSaveStatus('offline-saved');
-      const t3 = setTimeout(() => {
-        forceUnlockScroll();
-        setShowPostWorkout(false);
-        setCompletedSession(null);
-        clearPhotos();
-        setNotes('');
-        setRating(null);
-        setElapsedTime(0);
-        setSaveStatus('idle');
-      }, 2500);
-      saveTimeoutsRef.current.push(t3);
+    } catch {
+      saving.current = false;
+      setSaveStatus('error');
     }
-  }, [completedSession, photos, notes, rating, hrStats, clearPhotos, addWorkout, elapsedTime, t]);
+  }, [completedSession, photos, notes, rating, hrStats, clearPhotos, addWorkout, t]);
 
   // Discard workout
   const handleDiscard = useCallback(() => {
+    if (saving.current) return;
+    if (completedSession) void deleteOfflineWorkout(completedSession.id).catch(() => undefined);
+    setSaveStatus('idle');
     forceUnlockScroll();
     setShowPostWorkout(false);
     setCompletedSession(null);
     clearPhotos();
     setNotes('');
     setRating(null);
-    setElapsedTime(0);
-  }, [clearPhotos]);
+  }, [clearPhotos, completedSession]);
 
   // Export GPX
   const handleExportGPX = useCallback(() => {
@@ -1969,20 +1896,22 @@ export function WorkoutsPage() {
         accuracy: p.accuracy ?? undefined,
       })),
     };
-  }, [session]);
+  }, [session?.points]);
 
   // Current position for map
   const currentPosition = useMemo((): GeoPoint | null => {
     if (!session || session.points.length === 0) return null;
     const lastPoint = session.points[session.points.length - 1];
     return {
+      timestamp: lastPoint.timestamp,
+      segmentStart: lastPoint.segmentStart,
       lat: lastPoint.lat,
       lon: lastPoint.lon,
       heading: lastPoint.heading ?? undefined,
       speed: lastPoint.speed ?? undefined,
       accuracy: lastPoint.accuracy ?? undefined,
     };
-  }, [session]);
+  }, [session?.points]);
 
   const activity = ACTIVITY_TYPES.find(a => a.id === selectedActivity);
 
@@ -2017,10 +1946,10 @@ export function WorkoutsPage() {
           {/* Stats Grid */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
             {[
-              { label: t('workouts.distance'), value: formatDistance(metrics?.distance || 0), unit: 'km' },
+              { label: t('workouts.distance'), value: formatDistance(completedSession?.totalDistance || 0), unit: 'km' },
               { label: t('workouts.duration'), value: formatDuration(elapsedTime), unit: '' },
-              { label: t('workouts.avgPace'), value: formatPace(metrics?.avgPace || 0), unit: '/km' },
-              { label: t('workouts.calories'), value: Math.round(metrics?.calories || 0).toString(), unit: 'kcal' },
+              { label: t('workouts.avgPace'), value: formatPace(completedSession?.avgPace || 0), unit: '/km' },
+              { label: t('workouts.calories'), value: Math.round(completedSession?.calories || 0).toString(), unit: 'kcal' },
             ].map((stat) => (
               <Card key={stat.label} className="bg-card/50">
                 <CardContent className="pt-4 pb-3">
@@ -2194,6 +2123,9 @@ export function WorkoutsPage() {
                     <span className="text-sm text-emerald-600 dark:text-emerald-400">{t('workouts.workoutSaved')}</span>
                   </motion.div>
                 )}
+                {saveStatus === 'error' && (
+                  <p role="alert" className="mb-3 text-center text-sm text-red-500">Couldn’t save this workout. Please try again.</p>
+                )}
                 {saveStatus === 'offline-saved' && (
                   <motion.div
                     initial={{ opacity: 0, y: 10 }}
@@ -2208,10 +2140,10 @@ export function WorkoutsPage() {
               </AnimatePresence>
 
               <div className="flex gap-3">
-                <Button variant="outline" onClick={handleDiscard} className="flex-1" disabled={saveStatus !== 'idle'}>
+                <Button variant="outline" onClick={handleDiscard} className="flex-1" disabled={saveStatus !== 'idle' && saveStatus !== 'error'}>
                   {t('workouts.discard')}
                 </Button>
-                <Button onClick={handleSave} className="flex-1 bg-emerald-500 hover:bg-emerald-600" disabled={saveStatus !== 'idle'}>
+                <Button onClick={handleSave} className="flex-1 bg-emerald-500 hover:bg-emerald-600" disabled={saveStatus !== 'idle' && saveStatus !== 'error'}>
                   {saveStatus === 'saving' ? (
                     <><Loader2 className="w-4 h-4 mr-2 animate-spin" />{t('workouts.saving')}</>
                   ) : saveStatus === 'saved' ? (

@@ -146,7 +146,7 @@ interface FitnessContextType {
   workoutSummary: TodayWorkoutSummary | null;
   workoutsLoading: boolean;
   refetchWorkouts: () => Promise<void>;
-  addWorkout: (workout: Partial<WorkoutData>) => Promise<void>;
+  addWorkout: (workout: Partial<WorkoutData>, onQueued?: () => void) => Promise<void>;
   updateWorkout: (id: string, updates: Partial<WorkoutData>) => Promise<void>;
   deleteWorkout: (id: string) => Promise<void>;
 
@@ -650,9 +650,12 @@ export function FitnessProvider({ children }: { children: React.ReactNode }) {
     }
   }, [fetchMeasurements]);
 
-  const addWorkout = useCallback(async (workout: Partial<WorkoutData>) => {
-    if (!userIdRef.current) return;
-    if (addWorkoutPendingRef.current) return;
+  const addWorkout = useCallback(async (workout: Partial<WorkoutData>, onQueued?: () => void) => {
+    if (!userIdRef.current || addWorkoutPendingRef.current) {
+      if (onQueued) throw new Error('Workout save unavailable');
+      return;
+    }
+    let queued = false;
     addWorkoutPendingRef.current = true;
     const tempId = generateTempId();
     const now = new Date().toISOString();
@@ -661,7 +664,7 @@ export function FitnessProvider({ children }: { children: React.ReactNode }) {
       ...workout,
       id: tempId,
       startedAt: workout.startedAt || now,
-      source: 'manual'
+      source: workout.source || 'manual'
     } as WorkoutData;
 
     setWorkouts(prev => [optimisticWorkout, ...prev]);
@@ -674,29 +677,31 @@ export function FitnessProvider({ children }: { children: React.ReactNode }) {
         started_at: workout.startedAt || now,
         completed_at: workout.completedAt || null,
         duration_minutes: workout.durationMinutes || null,
-        active_duration: workout.activeDuration || null,
-        distance_meters: workout.distanceMeters || null,
-        calories_burned: workout.caloriesBurned || null,
+        active_duration: workout.activeDuration ?? null,
+        distance_meters: workout.distanceMeters ?? null,
+        calories_burned: workout.caloriesBurned ?? null,
         training_load: workout.trainingLoad || null,
         recovery_impact: workout.recoveryImpact || null,
         effort_score: workout.effortScore || null,
         avg_pace: workout.avgPace || null,
         avg_heart_rate: workout.avgHeartRate || null,
         max_heart_rate: workout.maxHeartRate || null,
-        elevation_gain: workout.elevationGain || null,
-        elevation_loss: workout.elevationLoss || null,
+        elevation_gain: workout.elevationGain ?? null,
+        elevation_loss: workout.elevationLoss ?? null,
         avg_speed: workout.avgSpeed || null,
         max_speed: workout.maxSpeed || null,
         route_data: workout.routeData || null,
+        ...(workout.splits ? { splits: workout.splits } : {}),
         photo_urls: workout.photos || null,
         is_pr: workout.isPR || false,
         pr_type: workout.prType || null,
         notes: workout.notes || null,
         rating: workout.rating || null,
-        source: 'manual'
-      } as any, { immediate: true });
+        source: workout.source || 'manual'
+      } as any, { immediate: true, onQueued: onQueued ? () => { queued = true; onQueued(); } : undefined });
       setWorkouts(prev => prev.map(w => w.id === tempId ? { ...w, id: createdRecord.id } : w));
-      await fetchWorkouts(false);
+      if (queued) return;
+      await fetchWorkouts(false).catch(() => undefined);
       incrementDataVersion();
       markActionTaken('profile:workout_logged');
       markActionTaken('realtime:workouts');
@@ -733,6 +738,7 @@ export function FitnessProvider({ children }: { children: React.ReactNode }) {
       }
     } catch (err) {
       setWorkouts(prev => prev.filter(w => w.id !== tempId));
+      if (onQueued) throw err;
     } finally {
       addWorkoutPendingRef.current = false;
     }

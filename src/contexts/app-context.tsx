@@ -435,7 +435,7 @@ interface AppContextType {
   workoutSummary: TodayWorkoutSummary | null;
   workoutsLoading: boolean;
   refetchWorkouts: () => Promise<void>;
-  addWorkout: (workout: Partial<WorkoutData>) => Promise<void>;
+  addWorkout: (workout: Partial<WorkoutData>, onQueued?: () => void) => Promise<void>;
   updateWorkout: (id: string, updates: Partial<WorkoutData>) => Promise<void>;
   deleteWorkout: (id: string) => Promise<void>;
 

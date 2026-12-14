@@ -147,7 +147,8 @@ export class SyncManager {
         const store = transaction.objectStore(STORE_NAME);
         const request = store.put(updatedItem);
         
-        request.onsuccess = () => {
+        transaction.onabort = () => reject(transaction.error ?? new Error('Queue write aborted'));
+        transaction.oncomplete = () => {
           this.notifyListeners();
           resolve(updatedItem);
         };
@@ -180,7 +181,8 @@ export class SyncManager {
       const store = transaction.objectStore(STORE_NAME);
       const request = store.add(item);
       
-      request.onsuccess = () => {
+      transaction.onabort = () => reject(transaction.error ?? new Error('Queue write aborted'));
+      transaction.oncomplete = () => {
         this.notifyListeners();
         resolve(item);
       };
