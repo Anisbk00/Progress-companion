@@ -1182,6 +1182,7 @@ export function WorkoutTrackingPage() {
             <LiveTrackingMap
               route={{ points: routePoints as any }}
               currentPosition={currentPosition}
+              gpsError={gpsError}
               fusionEngineRef={fusionEngineRef as any}
               isTracking={isTracking}
               height={mapExpanded ? "55vh" : "28vh"}

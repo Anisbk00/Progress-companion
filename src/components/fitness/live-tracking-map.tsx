@@ -15,6 +15,7 @@
  */
 
 import { useState, useEffect, useRef, useCallback, useMemo, type MutableRefObject } from "react";
+import { retarget, sample, validFix, type Motion } from './live-map-motion';
 import { usePermissionGuard } from "@/hooks/use-permission-guard";
 import maplibregl, { type Map, type Marker, type GeoJSONSource } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
@@ -71,6 +72,7 @@ export interface RouteData {
 interface LiveTrackingMapProps {
   route?: RouteData | null;
   currentPosition?: GeoPoint | null;
+  gpsError?: string | null;
   fusionEngineRef?: MutableRefObject<GPSFusionEngine | null>;
   isTracking?: boolean;
   className?: string;
@@ -506,6 +508,7 @@ function LiveHUD({
 export function LiveTrackingMap({
   route: routeProp,
   currentPosition,
+  gpsError,
   fusionEngineRef,
   isTracking = false,
   className,
@@ -583,8 +586,6 @@ export function LiveTrackingMap({
   const positionMarkerRef = useRef<Marker | null>(null);
   const animationFrameRef = useRef<number | null>(null);
   const isInitializedRef = useRef(false);
-  const lastPositionRef = useRef<{ lat: number; lon: number } | null>(null);
-  const lastCenterUpdateRef = useRef<number>(0);
   // Course-over-ground: bearing calculated from consecutive GPS positions
   // This is the most reliable heading source on web (no compass, GPS heading often null)
   const cogRef = useRef<number | null>(null);
@@ -619,8 +620,6 @@ export function LiveTrackingMap({
   const [isFollowing, setIsFollowing] = useState(true);
   // Keep isFollowingRef in sync for use inside rAF callbacks
   useEffect(() => { isFollowingRef.current = isFollowing; }, [isFollowing]);
-  const [zoom, setZoom] = useState(defaultZoom);
-  const [center, setCenter] = useState<[number, number] | null>(null);
   const [userPosition, setUserPosition] = useState<GeoPoint | null>(null);
   // Track isTracking in ref for GPS acquisition callbacks (avoids stale closure)
   const isTrackingRef = useRef(isTracking);
@@ -759,7 +758,7 @@ export function LiveTrackingMap({
     queueMicrotask(() => {
       setIsLoading(true);
       setError(null);
-      if (storedPosition) {
+      if (storedPosition && !isTracking) {
         setUserPosition(storedPosition);
         setGpsStatus('acquired');
       }
@@ -779,7 +778,8 @@ export function LiveTrackingMap({
         bearing: 0,
       });
 
-      map.on('load', () => {
+      // A slow raster tile must not block GPS, the marker, or the live camera.
+      map.once('style.load', () => {
         setIsLoading(false);
         onMapReadyRef.current?.();
         
@@ -908,6 +908,7 @@ export function LiveTrackingMap({
         // ═════════════════════════════════════════════════════════════════════════
         
         const el = document.createElement('div');
+        el.style.visibility = isTrackingRef.current ? 'hidden' : 'visible';
         el.className = 'premium-position-marker';
 
         // Direction arrow container - small and elegant
@@ -981,11 +982,11 @@ export function LiveTrackingMap({
           element: el,
           anchor: 'center',
           rotationAlignment: 'map',
+          subpixelPositioning: true,
         })
           .setLngLat(initialCenter)
           .addTo(map);
 
-        setCenter(initialCenter);
         
         // Mark sources and style as ready - route can now be rendered
         styleLoadedRef.current = true;
@@ -995,6 +996,7 @@ export function LiveTrackingMap({
       // Re-add sources when style changes (setStyle destroys all sources/layers)
       map.on('styledata', () => {
         requestAnimationFrame(() => {
+          if (map !== mapRef.current) return;
           if (!map.getSource('route')) {
             map.addSource('route', {
               type: 'geojson',
@@ -1050,13 +1052,10 @@ export function LiveTrackingMap({
         setIsLoading(false);
       });
 
-      map.on('zoom', () => {
-        setZoom(map.getZoom());
-      });
-
-      map.on('moveend', () => {
-        const c = map.getCenter();
-        setCenter([c.lng, c.lat]);
+      map.on('dragstart', () => {
+        if (!isTrackingRef.current) return;
+        isFollowingRef.current = false;
+        setIsFollowing(false);
       });
 
       mapRef.current = map;
@@ -1079,6 +1078,8 @@ export function LiveTrackingMap({
         mapRef.current = null;
         positionMarkerRef.current = null;
       }
+      recentering.current = false;
+      styleLoadedRef.current = false;
       isInitializedRef.current = false;
       gpsAttemptedRef.current = false;
       setSourcesReady(false);
@@ -1123,7 +1124,6 @@ export function LiveTrackingMap({
             if (isTrackingRef.current) return;
             const lngLat: [number, number] = [pos.coords.longitude, pos.coords.latitude];
             map.jumpTo({ center: lngLat, zoom: defaultZoom });
-            setCenter(lngLat);
             setUserPosition({
               lat: pos.coords.latitude,
               lon: pos.coords.longitude,
@@ -1175,7 +1175,6 @@ export function LiveTrackingMap({
             if (isFollowingRef.current) {
               map.panTo(lngLat, { duration: 500 });
             }
-            setCenter(lngLat);
             setUserPosition({
               lat: pos.coords.latitude,
               lon: pos.coords.longitude,
@@ -1337,21 +1336,14 @@ export function LiveTrackingMap({
         });
       }
 
-      // Fit to route bounds (F-LTM-4.15: prevent animation queuing)
+      // Only a saved route owns the viewport. Live updates draw the trail only.
+      if (isTracking) return;
       if (coordinates.length === 1) {
-        // FIX 11: Single point — use jumpTo instead of fitBounds to avoid errors
         map.jumpTo({ center: coordinates[0], zoom: 15 });
-      } else if (coordinates.length > 1) {
+      } else {
         const bounds = new maplibregl.LngLatBounds();
         coordinates.forEach(coord => bounds.extend(coord));
-        
-        if (!isTracking) {
-          // Post-workout view: always fit the entire route with more padding
-          map.fitBounds(bounds, { padding: 80, maxZoom: 16, duration: 0 });
-        } else if (isFollowingRef.current) {
-          // Active tracking: only animate for initial points to prevent animation queuing
-          map.fitBounds(bounds, { padding: 50, maxZoom: 16, duration: points.length <= 5 ? 0 : 500 });
-        }
+        map.fitBounds(bounds, { padding: 80, maxZoom: 16, duration: 0 });
       }
     });
 
@@ -1360,7 +1352,7 @@ export function LiveTrackingMap({
         cancelAnimationFrame(routeUpdateRafRef.current);
       }
     };
-  }, [points, isFollowing, isTracking, appTheme, sourcesReady]);
+  }, [points, isTracking, appTheme, sourcesReady]);
 
   // ═══════════════════════════════════════════════════════════════
   // HIDE/SHOW POSITION MARKER based on tracking state
@@ -1405,193 +1397,119 @@ export function LiveTrackingMap({
   // SMOOTH POSITION TRACKING
   // ═══════════════════════════════════════════════════════════════
 
-  const isAnimatingRef = useRef(false);
-  const smoothPositionRef = useRef<{ lat: number; lon: number; heading: number } | null>(null);
-  // FIX 8a: Only call setUserPosition if values actually changed (prevent 60fps re-renders)
-  const prevUserPosKeyRef = useRef('');
-  // FIX 8b: Only fire setGpsStatus('acquired') once per tracking session
-  const gpsAcquiredSentRef = useRef(false);
+  const latestFix = useRef(currentPosition);
+  useEffect(() => { latestFix.current = currentPosition; }, [currentPosition]);
+  const motionRef = useRef<Motion | null>(null);
+  const recentering = useRef(false);
 
   useEffect(() => {
     if (!isTracking) {
-      isAnimatingRef.current = false;
-      if (animationFrameRef.current) {
-        cancelAnimationFrame(animationFrameRef.current);
-      }
-      smoothPositionRef.current = null; // Reset stale position
-      prevUserPosKeyRef.current = ''; // Reset position comparison key
-      gpsAcquiredSentRef.current = false; // Allow gpsStatus to be set again on next tracking
-      cogRef.current = null; // Reset course-over-ground
-      prevPosForCogRef.current = null; // Reset previous position for CoG
+      motionRef.current = null;
+      cogRef.current = null;
+      prevPosForCogRef.current = null;
       return;
     }
+    if (!sourcesReady || isPaused) return;
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+    let lastHalo = -Infinity;
+    let haloDirty = true;
+    let haloZoom = -1;
+    let lastDrawn: { lat: number; lon: number } | null = null;
+    let lastHeading = -1;
+    let lastFix: GeoPoint | null = null;
 
-    isAnimatingRef.current = true;
-    smoothPositionRef.current = null; // Reset to avoid lerp from stale position
-
-    const animate = () => {
-      if (!isAnimatingRef.current) return;
-
+    const animate = (time: number) => {
+      animationFrameRef.current = requestAnimationFrame(animate);
       const map = mapRef.current;
       const marker = positionMarkerRef.current;
-      if (map && marker && map.isStyleLoaded()) {
-        let pos: { lat: number; lon: number; heading: number; speed: number; accuracy?: number; elevation?: number } | null = null;
+      if (!map || !marker || !styleLoadedRef.current) return;
+      const fused = fusionEngineRef?.current?.getCurrentState();
+      const fix = latestFix.current;
+      const pos: GeoPoint | null | undefined = validFix(fused) ? {
+        lat: fused.lat, lon: fused.lon, heading: fused.heading, speed: fused.speed,
+        elevation: fused.altitude, accuracy: fix?.accuracy, timestamp: fused.timestamp,
+      } : fix;
+      if (!validFix(pos)) return;
 
-        if (fusionEngineRef?.current) {
-          const fusedState = fusionEngineRef.current.getInterpolatedState();
-          if (fusedState) {
-            pos = {
-              lat: fusedState.lat,
-              lon: fusedState.lon,
-              heading: fusedState.heading,
-              speed: fusedState.speed,
-              accuracy: (fusedState as any).accuracy,
-              elevation: fusedState.altitude,
-            };
-          }
+      if (!lastFix || lastFix.lat !== pos.lat || lastFix.lon !== pos.lon ||
+          lastFix.timestamp !== pos.timestamp || lastFix.accuracy !== pos.accuracy) {
+        if (!motionRef.current || motionRef.current.to.lat !== pos.lat || motionRef.current.to.lon !== pos.lon) {
+          motionRef.current = retarget(motionRef.current, pos, time, reduced.matches);
         }
-
-        if (!pos && currentPosition) {
-          pos = {
-            lat: currentPosition.lat,
-            lon: currentPosition.lon,
-            heading: currentPosition.heading || 0,
-            speed: currentPosition.speed || 0,
-            accuracy: currentPosition.accuracy,
-            elevation: currentPosition.elevation,
-          };
-        }
-
-        if (pos) {
-          // FIX 8b: Only set gpsStatus('acquired') once per tracking session
-          if (!gpsAcquiredSentRef.current) { setGpsStatus('acquired'); gpsAcquiredSentRef.current = true; }
-          
-          // ── Course-over-ground (CoG) calculation ──────────────────
-          // Compute bearing from consecutive positions. This is the most
-          // reliable heading source on web where DeviceOrientation is
-          // unavailable and GPS heading is frequently null.
-          const cogNow = Date.now();
-          const prev = prevPosForCogRef.current;
-          if (prev) {
-            const cogDt = cogNow - prev.timestamp;
-            // Need at least 0.5s between samples and meaningful distance (>2m)
-            const distM = Math.sqrt(
-              Math.pow((pos.lat - prev.lat) * 111000, 2) +
-              Math.pow((pos.lon - prev.lon) * 111000 * Math.cos(prev.lat * Math.PI / 180), 2)
-            );
-            if (cogDt > 500 && distM > 2) {
-              const rawBearing = calculateBearing(prev.lat, prev.lon, pos.lat, pos.lon);
-              if (cogRef.current === null) {
-                cogRef.current = rawBearing;
-              } else {
-                // Smooth the CoG to avoid jitter
-                cogRef.current = smoothAngleTransition(cogRef.current, rawBearing, 0.4);
-              }
-              prevPosForCogRef.current = { lat: pos.lat, lon: pos.lon, timestamp: cogNow };
+        lastFix = pos;
+        haloDirty = true;
+        marker.getElement().style.visibility = 'visible';
+        setGpsStatus('acquired');
+        setUserPosition(pos);
+        // ── Course-over-ground (CoG) calculation ──────────────────
+        // Compute bearing from consecutive positions. This is the most
+        // reliable heading source on web where DeviceOrientation is
+        // unavailable and GPS heading is frequently null.
+        const cogNow = Date.now();
+        const prev = prevPosForCogRef.current;
+        if (prev) {
+          const cogDt = cogNow - prev.timestamp;
+          // Need at least 0.5s between samples and meaningful distance (>2m)
+          const distM = Math.sqrt(
+            Math.pow((pos.lat - prev.lat) * 111000, 2) +
+            Math.pow((pos.lon - prev.lon) * 111000 * Math.cos(prev.lat * Math.PI / 180), 2)
+          );
+          if (cogDt > 500 && distM > 2) {
+            const rawBearing = calculateBearing(prev.lat, prev.lon, pos.lat, pos.lon);
+            if (cogRef.current === null) {
+              cogRef.current = rawBearing;
+            } else {
+              // Smooth the CoG to avoid jitter
+              cogRef.current = smoothAngleTransition(cogRef.current, rawBearing, 0.4);
             }
-          } else {
             prevPosForCogRef.current = { lat: pos.lat, lon: pos.lon, timestamp: cogNow };
           }
-          
-          if (!smoothPositionRef.current) {
-            smoothPositionRef.current = { lat: pos.lat, lon: pos.lon, heading: pos.heading };
-          } else {
-            const lerpFactor = 0.12; // Reduced from 0.25 for smoother, less jittery movement
-            smoothPositionRef.current.lat += (pos.lat - smoothPositionRef.current.lat) * lerpFactor;
-            smoothPositionRef.current.lon += (pos.lon - smoothPositionRef.current.lon) * lerpFactor;
-            smoothPositionRef.current.heading = pos.heading;
-          }
-
-          const lngLat: [number, number] = [smoothPositionRef.current.lon, smoothPositionRef.current.lat];
-          
-          marker.setLngLat(lngLat);
-          
-          // Rotate the direction arrow based on heading
-          // Priority: device compass (mobile) > CoG bearing (web) > fusion heading > GPS heading
-          // On web, DeviceOrientation is unavailable, so CoG is the primary source.
-          const arrowHeading = deviceHeadingRef.current ?? cogRef.current ?? smoothPositionRef.current.heading;
-          const markerEl = marker.getElement();
-          if (markerEl && arrowHeading != null && !isNaN(arrowHeading)) {
-            const directionEl = markerEl.querySelector('.direction-arrow-container') as HTMLDivElement;
-            if (directionEl) {
-              // Rotate the direction arrow to show movement direction
-              directionEl.style.transform = `rotate(${arrowHeading}deg)`;
-            }
-          }
-
-          // Update accuracy circle and glow - Uber-style visibility
-          const accuracySource = map.getSource('accuracy') as GeoJSONSource;
-          const accuracyGlowSource = map.getSource('accuracy-glow') as GeoJSONSource;
-          
-          // Calculate accuracy-based radius with minimum visibility
-          const gpsAccuracy = pos.accuracy || 30; // Default 30m if not provided
-          const metersToPixels = 156543.03392 * Math.cos(pos.lat * Math.PI / 180) / Math.pow(2, zoom);
-          const accuracyRadiusPixels = Math.max(30, Math.min(200, gpsAccuracy / metersToPixels));
-          
-          if (accuracySource) {
-            accuracySource.setData({
-              type: 'Feature',
-              geometry: { type: 'Point', coordinates: lngLat },
-            } as any);
-            map.setPaintProperty('accuracy-circle', 'circle-radius', accuracyRadiusPixels);
-          }
-          
-          // Update outer glow - always larger than accuracy circle
-          if (accuracyGlowSource) {
-            accuracyGlowSource.setData({
-              type: 'Feature',
-              geometry: { type: 'Point', coordinates: lngLat },
-            } as any);
-            map.setPaintProperty('accuracy-glow-circle', 'circle-radius', accuracyRadiusPixels * 1.6);
-          }
-
-          const now = Date.now();
-          if (isFollowing && now - lastCenterUpdateRef.current > 400) {
-            if (!lastPositionRef.current || 
-                Math.abs(lastPositionRef.current.lat - pos.lat) > 0.000005 ||
-                Math.abs(lastPositionRef.current.lon - pos.lon) > 0.000005) {
-              map.panTo(lngLat, { duration: 250, animate: true });
-              lastPositionRef.current = { lat: pos.lat, lon: pos.lon };
-              lastCenterUpdateRef.current = now;
-              setCenter(lngLat);
-            }
-          }
-
-          if (mapMode === 'heading-up') {
-            const rotateHeading = deviceHeadingRef.current ?? cogRef.current ?? smoothPositionRef.current.heading;
-            if (rotateHeading != null && !isNaN(rotateHeading)) {
-              map.rotateTo(rotateHeading, { duration: 80 });
-            }
-          }
-
-          // FIX 8a: Only call setUserPosition if values actually changed
-          const newPosKey = `${smoothPositionRef.current.lat.toFixed(6)},${smoothPositionRef.current.lon.toFixed(6)},${(pos.speed||0).toFixed(1)}`;
-          if (newPosKey !== prevUserPosKeyRef.current) {
-            prevUserPosKeyRef.current = newPosKey;
-            setUserPosition({
-              lat: smoothPositionRef.current.lat,
-              lon: smoothPositionRef.current.lon,
-              heading: smoothPositionRef.current.heading,
-              speed: pos.speed,
-              accuracy: pos.accuracy,
-              elevation: pos.elevation,
-            });
-          }
+        } else {
+          prevPosForCogRef.current = { lat: pos.lat, lon: pos.lon, timestamp: cogNow };
         }
       }
 
-      animationFrameRef.current = requestAnimationFrame(animate);
-    };
+      if (!motionRef.current) return;
+      const point = sample(motionRef.current, time);
+      const lngLat: [number, number] = [point.lon, point.lat];
+      const moved = lastDrawn?.lat !== point.lat || lastDrawn?.lon !== point.lon;
+      if (moved) marker.setLngLat(lngLat);
+      const heading = deviceHeadingRef.current ?? cogRef.current ?? pos.heading ?? 0;
+      const turned = Number.isFinite(heading) && Math.abs(lastHeading - heading) > 0.5;
+      if (turned && directionArrowRef.current) {
+        directionArrowRef.current.style.transform = 'rotate(' + heading + 'deg)';
+        lastHeading = heading;
+      }
 
-    animationFrameRef.current = requestAnimationFrame(animate);
+      // Move the marker and camera on the same clock. A separate pan or
+      // rotate animation would cancel the preceding camera transition.
+      if (isFollowingRef.current && !recentering.current && !map.isZooming() &&
+          (moved || (turned && mapMode === 'heading-up'))) {
+        map.jumpTo({ center: lngLat, bearing: mapMode === 'heading-up' ? Math.max(0, lastHeading) : 0 });
+      }
+      lastDrawn = point;
 
-    return () => {
-      isAnimatingRef.current = false;
-      if (animationFrameRef.current) {
-        cancelAnimationFrame(animationFrameRef.current);
+      // Avoid invalidating the MapLibre style every frame.
+      if (moved || map.getZoom() !== haloZoom) haloDirty = true;
+      if (haloDirty && time - lastHalo >= 200) {
+        haloDirty = false;
+        haloZoom = map.getZoom();
+        lastHalo = time;
+        const scale = 78271.52 * Math.cos(point.lat * Math.PI / 180) / 2 ** map.getZoom();
+        const radius = Math.max(6, Math.min(200, (pos.accuracy || 30) / scale));
+        for (const id of ['accuracy', 'accuracy-glow']) {
+          const source = map.getSource(id) as GeoJSONSource | undefined;
+          if (!source || !map.getLayer(id + '-circle')) continue;
+          source.setData({ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: lngLat } });
+          map.setPaintProperty(id + '-circle', 'circle-radius', id === 'accuracy' ? radius : radius * 1.6);
+        }
       }
     };
-  }, [isTracking, fusionEngineRef, currentPosition, isFollowing, mapMode, zoom]);
+    animationFrameRef.current = requestAnimationFrame(animate);
+    return () => {
+      if (animationFrameRef.current !== null) cancelAnimationFrame(animationFrameRef.current);
+    };
+  }, [isTracking, isPaused, sourcesReady, fusionEngineRef, mapMode]);
 
   // ═══════════════════════════════════════════════════════════════
   // DEVICE ORIENTATION - Compass heading for direction arrow
@@ -1652,7 +1570,7 @@ export function LiveTrackingMap({
 
     // Request permission on iOS 13+ (requires user gesture context)
     const requestIOSPermission = async () => {
-      if (typeof (DeviceOrientationEvent as any).requestPermission === 'function') {
+      if (typeof DeviceOrientationEvent !== 'undefined' && typeof (DeviceOrientationEvent as any).requestPermission === 'function') {
         try {
           const response = await (DeviceOrientationEvent as any).requestPermission();
           if (response === 'granted') {
@@ -1742,7 +1660,7 @@ export function LiveTrackingMap({
     };
 
     // Request permission on iOS 13+
-    if (typeof (DeviceOrientationEvent as any).requestPermission === 'function') {
+    if (typeof DeviceOrientationEvent !== 'undefined' && typeof (DeviceOrientationEvent as any).requestPermission === 'function') {
       (DeviceOrientationEvent as any).requestPermission().then((response: string) => {
         if (response === 'granted') {
           window.addEventListener('deviceorientation', handleOrientation, true);
@@ -1781,14 +1699,19 @@ export function LiveTrackingMap({
 
   const handleRecenter = useCallback(() => {
     const map = mapRef.current;
-    if (!map || !userPosition) return;
-    
-    map.flyTo({
-      center: [userPosition.lon, userPosition.lat],
-      zoom: 17,
-      duration: 800,
-    });
+    if (!map) return;
+    isFollowingRef.current = true;
     setIsFollowing(true);
+    if (!userPosition) return;
+    map.stop();
+    recentering.current = true;
+    map.once('moveend', () => {
+      recentering.current = false;
+      const marker = positionMarkerRef.current;
+      if (marker && isFollowingRef.current && mapRef.current === map)
+        map.jumpTo({ center: marker.getLngLat() });
+    });
+    map.easeTo({ center: [userPosition.lon, userPosition.lat], duration: 380 });
   }, [userPosition]);
 
   // Handle fullscreen toggle with callback
@@ -1854,7 +1777,7 @@ export function LiveTrackingMap({
 
       {/* GPS Status Indicator - Premium Glass Style (theme-aware) */}
       <AnimatePresence>
-        {gpsStatus === 'acquiring' && !isLoading && !isTracking && (
+        {!isLoading && (isTracking ? gpsStatus !== 'acquired' || gpsError : gpsStatus === 'acquiring') && (
           <motion.div
             initial={{ opacity: 0, y: -20 }}
             animate={{ opacity: 1, y: 0 }}
@@ -1869,7 +1792,7 @@ export function LiveTrackingMap({
                 <div className="w-4 h-4 rounded-full animate-ping absolute" style={{ backgroundColor: `${colors.primary}40` }} />
                 <div className="w-4 h-4 rounded-full relative" style={{ backgroundColor: colors.primary }} />
               </div>
-              <span className="text-sm font-medium" style={{ color: colors.text }}>Finding your location...</span>
+              <span className="text-sm font-medium" style={{ color: colors.text }}>{gpsError || 'Finding your location...'}</span>
             </div>
           </motion.div>
         )}
@@ -1932,7 +1855,12 @@ export function LiveTrackingMap({
           {/* Follow Position */}
           <motion.button
             whileTap={{ scale: 0.9 }}
-            onClick={() => setIsFollowing(prev => !prev)}
+            onClick={() => {
+              if (!isFollowing) return handleRecenter();
+              isFollowingRef.current = false;
+              setIsFollowing(false);
+              mapRef.current?.stop();
+            }}
             className="w-10 h-10 sm:w-11 sm:h-11 rounded-xl flex items-center justify-center transition-all backdrop-blur-xl border shadow-lg"
             style={{ 
               backgroundColor: isFollowing ? colors.primary : colors.bgCard,

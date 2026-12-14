@@ -2277,6 +2277,8 @@ export function WorkoutsPage() {
           <LiveTrackingMap
             route={routeData}
             currentPosition={currentPosition}
+            gpsError={gpsError}
+            defaultZoom={17}
             height="45vh"
             showControls={true}
             showFollowingControls={true}

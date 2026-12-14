@@ -289,24 +289,16 @@ class KalmanFilter2D {
     this.x[3] += K30 * y0 + K31 * y1;
     
     // Update covariance: P = (I - K*H) * P  where H = [[1,0],[0,1]]
-    // Store original P before mutation to avoid use-after-mutation errors
-    const P00 = this.P[0][0], P01 = this.P[0][1], P10 = this.P[1][0], P11 = this.P[1][1];
-    const P20 = this.P[2][0], P21 = this.P[2][1], P30 = this.P[3][0], P31 = this.P[3][1];
-
-    this.P[0][0] = P00 * (1 - K00);
-    this.P[0][1] = P01 * (1 - K00);
-    this.P[1][0] = P10 * (1 - K11);
-    this.P[1][1] = P11 * (1 - K11);
-    this.P[2][0] = P20 - K20 * P00;
-    this.P[0][2] = this.P[2][0];
-    this.P[2][1] = P21 - K21 * P10;
-    this.P[1][2] = this.P[2][1];
-    this.P[3][0] = P30 - K30 * P00;
-    this.P[0][3] = this.P[3][0];
-    this.P[3][1] = P31 - K31 * P10;
-    this.P[1][3] = this.P[3][1];
-    this.P[2][2] = P20 - K20 * P00; // Simplified
-    this.P[3][3] = P30 - K30 * P00; // Simplified
+    // Independent position/velocity blocks for east and north. Each row
+    // must use the original position rows, including the velocity variances.
+    const east = this.P[0].slice();
+    const north = this.P[1].slice();
+    const gains = [[K00, K01], [K10, K11], [K20, K21], [K30, K31]];
+    for (let i = 0; i < 4; i++) {
+      for (let j = 0; j < 4; j++) {
+        this.P[i][j] -= gains[i][0] * east[j] + gains[i][1] * north[j];
+      }
+    }
   }
   
   /**
@@ -396,6 +388,10 @@ export class GPSFusionEngine {
   private isOutlier(gps: GPSReading): boolean {
     this.totalGPSReadings++;
     
+    if (!Number.isFinite(gps.lat) || !Number.isFinite(gps.lon) ||
+        Math.abs(gps.lat) > 90 || Math.abs(gps.lon) > 180 ||
+        !Number.isFinite(gps.timestamp) || !Number.isFinite(gps.accuracy)) return true;
+
     // Reject very low accuracy
     if (gps.accuracy > MIN_GPS_ACCURACY) {
       this.outlierCount++;
@@ -443,8 +439,10 @@ export class GPSFusionEngine {
       }
     }
     
-    // Speed consistency check: if standing still, reject distant points
-    if (this.currentState && this.currentState.speed < 0.3 && distance > 5) {
+    // A previous standstill alone cannot rule out starting a run.
+    // Allow several metres per second when fixes are spaced apart.
+    if (this.currentState && this.currentState.speed < 0.3 &&
+        (gps.speed == null || gps.speed < 0.3) && distance > Math.max(5, 5 * dt)) {
       this.outlierCount++;
       return true;
     }
