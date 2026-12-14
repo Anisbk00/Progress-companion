@@ -1,20 +1,9 @@
-/**
- * Iron Coach Cloud Completion - Using Groq
- * 
- * AI service using Groq (llama-3.3-70b-versatile) for:
- * - Text completions (Iron Coach chat)
- * 
- * This provides AI-powered coaching responses.
- */
-
-import { generateText, streamText } from '@/lib/ai/groq-service';
-
-// Groq model name for cache keys
-const MODEL_NAME = 'groq-llama-3.3-70b';
+import { generateText, streamText, MODEL_NAME } from '@/lib/ai/groq-service';
 import { getCachedPromptResult, setCachedPromptResult } from './prompt-cache';
 import { buildHybridCoachSystemPrompt, type CoachingTone } from './prompt-template';
 
 export interface CloudStreamOptions {
+  userId?: string;
   prompt: string | { system: string; user: string };
   signal?: AbortSignal;
   onToken: (token: string) => void;
@@ -61,10 +50,6 @@ export async function completeCloudPrompt(
   locale = 'en',
   tone: CoachingTone = 'aggressive'
 ): Promise<string> {
-  // Check cache
-  const cached = getCachedPromptResult(MODEL_NAME, prompt, locale);
-  if (cached) return cached;
-
   // Determine full prompt
   const fullPrompt = systemPrompt 
     ? `${systemPrompt}\n\n${prompt}`
@@ -73,8 +58,6 @@ export async function completeCloudPrompt(
   try {
     const content = await generateText(fullPrompt);
     
-    // Cache the result with locale
-    setCachedPromptResult(MODEL_NAME, prompt, content, undefined, locale);
     return content;
   } catch (error) {
     if (error instanceof Error && error.message.includes('timeout')) {
@@ -84,33 +67,6 @@ export async function completeCloudPrompt(
   }
 }
 
-/**
- * Check if an error is a rate-limit / transient error worth retrying
- */
-function isRetryableError(error: unknown): boolean {
-  const msg = error instanceof Error ? error.message : String(error);
-  return (
-    msg.includes('rate limit') ||
-    msg.includes('busy') ||
-    msg.includes('quota') ||
-    msg.includes('429') ||
-    msg.includes('high demand') ||
-    msg.includes('too many') ||
-    msg.includes('timed out') ||
-    msg.includes('timeout') ||
-    msg.includes('503') ||
-    msg.includes('502')
-  );
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-/**
- * Stream a prompt completion using Groq with real token streaming
- * streamText has built-in model fallback (70b → 8b → mixtral)
- */
 export async function streamCloudPrompt(options: CloudStreamOptions & { locale?: string; tone?: CoachingTone }): Promise<string> {
   const { prompt, onToken, signal, locale = 'en', userQuestion } = options;
   
@@ -144,91 +100,16 @@ export async function streamCloudPrompt(options: CloudStreamOptions & { locale?:
     }
   }
 
-  // Cache check for simple prompts
-  const cached = !hasRichContext ? getCachedPromptResult(MODEL_NAME, typeof prompt === 'string' ? prompt : JSON.stringify(prompt), locale) : null;
+  const scope = options.userId && !hasRichContext ? MODEL_NAME + ':' + options.userId : null;
+  const cached = scope ? getCachedPromptResult(scope, effectiveUserPrompt, locale) : null;
   if (cached) {
     for (const ch of cached) onToken(ch);
     return cached;
   }
 
-  // Single attempt — streamText handles model fallback internally
-  // If that fails, try direct Groq API call as second chance
-  const directGroqFallback = async (userMsg: string, sysMsg: string | undefined) => {
-    const apiKey = process.env.GROQ_API_KEY;
-    if (!apiKey) {
-      return null;
-    }
-    
-    // Each model has its own rate limit pool on Groq.
-    // DECOMMISSIONED (do NOT add back): llama-3.1-70b-versatile, gemma2-9b-it, mixtral-8x7b-32768, llama3-8b-8192, llama3-70b-8192
-    const models = ['llama-3.1-8b-instant', 'deepseek-r1-distill-llama-70b', 'qwen-qwq-32b', 'llama-3.3-70b-versatile'];
-    for (const model of models) {
-      try {
-        const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${apiKey}`,
-          },
-          body: JSON.stringify({
-            model,
-            messages: [
-              ...(sysMsg ? [{ role: 'system' as const, content: sysMsg }] : []),
-              { role: 'user' as const, content: userMsg },
-            ],
-            temperature: 0.35,
-            max_tokens: 1024,
-            stream: true,
-          }),
-        });
-
-        if (!resp.ok || !resp.body) {
-          const errText = await resp.text().catch(() => '');
-          continue;
-        }
-
-        const reader = resp.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        let text = '';
-        let hasContent = false;
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed || !trimmed.startsWith('data: ')) continue;
-            const data = trimmed.slice(6);
-            if (data === '[DONE]') continue;
-            try {
-              const chunk = JSON.parse(data);
-              const token = chunk.choices?.[0]?.delta?.content;
-              if (token) {
-                hasContent = true;
-                text += token;
-                onToken(token);
-              }
-            } catch {}
-          }
-        }
-
-        if (hasContent && text.trim()) {
-          return text;
-        }
-      } catch (err) {
-      }
-    }
-    return null;
-  };
-
+  let fullText = '';
   try {
-    let fullText = '';
-    const stream = streamText(effectiveUserPrompt, effectiveSystemPrompt, 1024);
-    
+    const stream = streamText(effectiveUserPrompt, effectiveSystemPrompt, 1024, signal);
     for await (const token of stream) {
       if (signal?.aborted) return fullText;
       fullText += token;
@@ -237,28 +118,15 @@ export async function streamCloudPrompt(options: CloudStreamOptions & { locale?:
     
 
     if (!fullText?.trim()) {
-      // Try direct Groq API as second chance
-      const fallbackResult = await directGroqFallback(effectiveUserPrompt, effectiveSystemPrompt);
-      if (fallbackResult) return fallbackResult;
-      
       const fallback = locale === 'fr' ? "Écoute ! J'ai un petit souci là. Réessaie dans quelques secondes. 💪" : locale === 'ar' ? "اسمع! عندي مشكلة صغيرة. حاول مرة ثانية بعد ثواني. 💪" : "Listen up! I'm having a moment here. Try asking me again in a few seconds. 💪";
       for (const ch of fallback) onToken(ch);
       return fallback;
     }
 
-    if (!hasRichContext) {
-      setCachedPromptResult(MODEL_NAME, typeof prompt === 'string' ? prompt : JSON.stringify(prompt), fullText, undefined, locale);
-    }
+    if (scope) setCachedPromptResult(scope, effectiveUserPrompt, fullText, undefined, locale);
     return fullText;
-  } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-
-    // ── Detailed console logging ──
-
-    // Try direct Groq API as second chance before giving up
-    const fallbackResult = await directGroqFallback(effectiveUserPrompt, effectiveSystemPrompt);
-    if (fallbackResult) return fallbackResult;
-
+  } catch {
+    if (signal?.aborted || fullText) return fullText;
     // NEVER show raw API errors to users — only a friendly message
     const userFallback = locale === 'fr' ? "💪 Je suis débordé là. Attends un peu et réessaie !" : locale === 'ar' ? "💪 أنا مشغول حاليا. حاول بعد شوية!" : "💪 I'm slammed right now. Give me a sec and try again!";
     for (const ch of userFallback) onToken(ch);
@@ -267,7 +135,7 @@ export async function streamCloudPrompt(options: CloudStreamOptions & { locale?:
 }
 
 /**
- * Create an embedding (Groq does not offer embeddings - returns empty)
+ * Create an embedding when enabled
  */
 export async function createCloudEmbedding(_input: string): Promise<number[]> {
   // Import dynamically to avoid circular dependencies

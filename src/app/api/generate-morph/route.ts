@@ -22,9 +22,9 @@ import { checkRateLimit, createRateLimitKey, rateLimitExceededResponse } from '@
 // Groq VLM client
 // ═══════════════════════════════════════════════════════════════
 
-// Groq VLM client — qwen/qwen3.6-27b (multimodal vision model)
+// Groq VLM client — qwen/qwen3.8-27b (multimodal vision model)
 const GROQ_API_KEY = process.env.GROQ_API_KEY;
-const GROQ_VISION_MODEL = 'qwen/qwen3.6-27b';
+const GROQ_VISION_MODEL = 'qwen/qwen3.8-27b';
 
 // ═══════════════════════════════════════════════════════════════
 // POST /api/generate-morph
@@ -107,6 +107,7 @@ Then, describe what a person at ${percentage}% of this transformation journey wo
 Be objective and detailed. Respond with both the transformation analysis and the intermediate state description.`;
 
         const groqResponse = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          redirect: 'error',
           method: 'POST',
           headers: {
             'Authorization': `Bearer ${GROQ_API_KEY}`,
@@ -132,6 +133,7 @@ Be objective and detailed. Respond with both the transformation analysis and the
                 ],
               },
             ],
+            reasoning_effort: 'none',
             max_tokens: 1024,
             temperature: 0.4,
           }),
@@ -143,7 +145,6 @@ Be objective and detailed. Respond with both the transformation analysis and the
           changesDescription = groqData.choices?.[0]?.message?.content || 'Analysis completed but no description returned.';
           confidence = 75;
         } else {
-          const errText = await groqResponse.text().catch(() => 'unknown error');
           changesDescription = `Vision analysis unavailable (API returned ${groqResponse.status}). Based on the progress percentage of ${percentage}%, the intermediate state would show moderate changes between your before and after photos.`;
         }
       } catch (vlmError) {

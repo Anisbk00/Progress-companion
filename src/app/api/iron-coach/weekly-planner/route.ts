@@ -1,8 +1,9 @@
+import { completion, tokens, hasTextProvider } from '@/lib/ai/providers';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseUser } from '@/lib/supabase/supabase-data';
 import { calculatePersonalizedTargets } from '@/lib/personalized-targets';
 
-// The planner AI generation uses direct Groq API calls with streaming.
+// The planner AI generation uses the shared text providers.
 const MAX_WEEKLY_GENERATIONS = 2; // Total plan generations per week (auto + manual + template)
 
 /**
@@ -1345,92 +1346,26 @@ function generateFallbackPlan(userData: UserComprehensiveData, weekStartStr: str
   };
 }
 
-/**
- * AI plan generation via direct Groq API call with model fallback.
- */
-async function generateTextFast(
-  systemPrompt: string,
-  userPrompt: string,
-  errors: AIErrorDetail[],
-): Promise<string | null> {
-  const GROQ_API_KEY = process.env.GROQ_API_KEY;
-  if (GROQ_API_KEY) {
-    // Each model has its own rate limit pool on Groq. Order: best quality first, then fallbacks.
-    // DECOMMISSIONED (do NOT add back): llama-3.1-70b-versatile, gemma2-9b-it, mixtral-8x7b-32768, llama3-8b-8192, llama3-70b-8192
-    const modelsToTry = ['llama-3.3-70b-versatile', 'deepseek-r1-distill-llama-70b', 'qwen-qwq-32b', 'llama-3.1-8b-instant'];
+function requestPlan(system: string, user: string, stream: boolean, signal?: AbortSignal) {
+  return completion({
+    messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+    temperature: 0.3, max_tokens: 4096, stream,
+  }, undefined, 45000, signal);
+}
 
-    for (let i = 0; i < modelsToTry.length; i++) {
-      const model = modelsToTry[i];
-
-      try {
-        const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${GROQ_API_KEY}`,
-          },
-          body: JSON.stringify({
-            model,
-            messages: [
-              { role: 'system', content: systemPrompt },
-              { role: 'user', content: userPrompt },
-            ],
-            temperature: 0.3,
-            max_tokens: 8192,
-          }),
-        });
-
-        if (!response.ok) {
-          const errText = await response.text().catch(() => '');
-          const errStatus = response.status;
-          const errCategory = errStatus === 429 ? 'RATE_LIMIT' : errStatus === 401 ? 'AUTH' : errStatus === 400 ? 'BAD_REQUEST' : errStatus >= 500 ? 'SERVER_ERROR' : 'UNKNOWN';
-          errors.push({
-            attempt: `direct-${i + 1}`,
-            stage: 'api_call',
-            model,
-            error: `API ${errStatus} (${errCategory}): ${errText.substring(0, 200)}`,
-            timestamp: new Date().toISOString(),
-          });
-          if (i < modelsToTry.length - 1) continue;
-          continue;
-        }
-
-        const result = await response.json();
-        const content = result.choices?.[0]?.message?.content;
-        if (!content) {
-          errors.push({
-            attempt: `direct-${i + 1}`,
-            stage: 'api_call',
-            model,
-            error: 'Empty response',
-            timestamp: new Date().toISOString(),
-          });
-          if (i < modelsToTry.length - 1) continue;
-          continue;
-        }
-
-        return content;
-      } catch (err) {
-        const errMsg = err instanceof Error ? err.message : String(err);
-        errors.push({
-          attempt: `direct-${i + 1}`,
-          stage: 'api_call',
-          model,
-          error: errMsg,
-          timestamp: new Date().toISOString(),
-        });
-        if (i < modelsToTry.length - 1) continue;
-      }
-    }
-  } else {
+async function generateTextFast(system: string, user: string, errors: AIErrorDetail[]): Promise<string | null> {
+  try {
+    const response = await requestPlan(system, user, false);
+    return (await response.json()).choices?.[0]?.message?.content || null;
+  } catch {
+    errors.push({ attempt: 'shared', stage: 'api_call', model: 'shared',
+      error: 'Plan generation unavailable', timestamp: new Date().toISOString() });
+    return null;
   }
-
-  // Direct Groq failed or no API key
-  return null;
 }
 
 /**
- * Generate weekly plan via direct Groq API.
+ * Generate weekly plan via shared AI service.
  * Falls back to template if all strategies fail.
  */
 async function generatePlanWithAI(systemPrompt: string, userPrompt: string): Promise<AIPlanResult> {
@@ -2209,7 +2144,7 @@ function parsePlanFromText(responseText: string): { plan: any; errors: AIErrorDe
     errors.push({
       attempt: 'stream',
       stage: 'truncated',
-      model: 'groq-stream',
+      model: 'ai-stream',
       error: `Response truncated at ${responseText.length} chars. Auto-repair attempted.`,
       timestamp: new Date().toISOString(),
     });
@@ -2228,7 +2163,7 @@ function parsePlanFromText(responseText: string): { plan: any; errors: AIErrorDe
       errors.push({
         attempt: 'stream',
         stage: 'padded',
-        model: 'groq-stream',
+        model: 'ai-stream',
         error: `Plan had ${dayCount}/7 days. Missing days padded with rest days.`,
         timestamp: new Date().toISOString(),
       });
@@ -2286,7 +2221,7 @@ function parsePlanFromText(responseText: string): { plan: any; errors: AIErrorDe
     errors.push({
       attempt: 'stream',
       stage: 'invalid_structure',
-      model: 'groq-stream',
+      model: 'ai-stream',
       error: `Incomplete plan: ${dayCount}/7 days. AI likely got cut off.`,
       timestamp: new Date().toISOString(),
     });
@@ -2294,7 +2229,7 @@ function parsePlanFromText(responseText: string): { plan: any; errors: AIErrorDe
     errors.push({
       attempt: 'stream',
       stage: 'json_parse',
-      model: 'groq-stream',
+      model: 'ai-stream',
       error: `JSON parse failed: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
       timestamp: new Date().toISOString(),
     });
@@ -2359,7 +2294,7 @@ function parsePlanFromText(responseText: string): { plan: any; errors: AIErrorDe
       errors.push({
         attempt: 'stream',
         stage: 'json_repair',
-        model: 'groq-stream',
+        model: 'ai-stream',
         error: 'JSON repair failed',
         timestamp: new Date().toISOString(),
       });
@@ -2369,112 +2304,16 @@ function parsePlanFromText(responseText: string): { plan: any; errors: AIErrorDe
   return { plan: null, errors };
 }
 
-/**
- * Stream a plan generation from Groq API. Returns accumulated text.
- * Model fallback chain: llama-3.3-70b-versatile → deepseek-r1-distill-llama-70b → qwen-qwq-32b → llama-3.1-8b-instant
- * Each model has its own rate limit pool on Groq, so if one is at daily limit, others likely still have quota.
- * DECOMMISSIONED (do NOT add back): llama-3.1-70b-versatile, gemma2-9b-it, mixtral-8x7b-32768, llama3-8b-8192, llama3-70b-8192
- */
-async function streamGroqPlan(
-  systemPrompt: string, 
-  userPrompt: string, 
-  apiKey: string
-): Promise<{ text: string; errors: AIErrorDetail[] } | null> {
-  const models = ['llama-3.3-70b-versatile', 'deepseek-r1-distill-llama-70b', 'qwen-qwq-32b', 'llama-3.1-8b-instant'];
-  const allErrors: AIErrorDetail[] = [];
-  
-  for (const model of models) {
-    try {
-      
-      const groqResp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userPrompt + '\n\nRemember: Return ONLY valid JSON. No markdown code fences. No explanations.' },
-          ],
-          temperature: 0.3,
-          max_tokens: 8192,
-          stream: true,
-        }),
-      });
-      
-      if (!groqResp.ok || !groqResp.body) {
-        const errText = await groqResp.text().catch(() => '');
-        const errStatus = groqResp.status;
-        const errCategory = errStatus === 429 ? 'RATE_LIMIT' : errStatus === 401 ? 'AUTH' : errStatus === 400 ? 'BAD_REQUEST' : errStatus >= 500 ? 'SERVER_ERROR' : 'UNKNOWN';
-        const errMsg = `HTTP ${errStatus} (${errCategory}): ${errText.substring(0, 300)}`;
-        allErrors.push({
-          attempt: `stream-${model}`,
-          stage: 'api_call',
-          model,
-          error: errMsg,
-          timestamp: new Date().toISOString(),
-        });
-        continue;
-      }
-      
-      const reader = groqResp.body.getReader();
-      const decoder = new TextDecoder();
-      let fullContent = '';
-      let sseBuffer = '';
-      
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        
-        sseBuffer += decoder.decode(value, { stream: true });
-        const lines = sseBuffer.split('\n');
-        sseBuffer = lines.pop() || '';
-        
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed || !trimmed.startsWith('data: ')) continue;
-          const jsonStr = trimmed.slice(6);
-          if (jsonStr === '[DONE]') continue;
-          
-          try {
-            const parsed = JSON.parse(jsonStr);
-            const delta = parsed.choices?.[0]?.delta?.content || '';
-            if (delta) {
-              fullContent += delta;
-            }
-          } catch {
-            // Ignore malformed SSE chunks
-          }
-        }
-      }
-      
-        
-      if (fullContent.length > 100) {
-        return { text: fullContent, errors: allErrors };
-      } else {
-        allErrors.push({
-          attempt: `stream-${model}`,
-          stage: 'truncated',
-          model,
-          error: `Response too short: ${fullContent.length} chars`,
-          timestamp: new Date().toISOString(),
-        });
-      }
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      allErrors.push({
-        attempt: `stream-${model}`,
-        stage: 'api_call',
-        model,
-        error: errMsg,
-        timestamp: new Date().toISOString(),
-      });
-    }
+async function streamPlan(system: string, user: string, signal: AbortSignal) {
+  try {
+    const response = await requestPlan(system, user + '\nReturn only valid JSON. No markdown.', true, signal);
+    let text = '';
+    for await (const token of tokens(response)) text += token;
+    return text.trim() ? { text, errors: [] as AIErrorDetail[] } : null;
+  } catch {
+    signal.throwIfAborted();
+    return null;
   }
-  
-  return null;
 }
 
 // MAIN API HANDLERS
@@ -2609,9 +2448,7 @@ export async function POST(request: NextRequest) {
     }
 
     // ═══ AI PLAN GENERATION (STREAMING — works on Vercel Hobby) ═══
-    const GROQ_API_KEY = process.env.GROQ_API_KEY;
-    
-    if (!GROQ_API_KEY) {
+    if (!hasTextProvider()) {
       return NextResponse.json({
         success: false,
         error: 'ai_generation_failed',
@@ -2651,24 +2488,24 @@ export async function POST(request: NextRequest) {
         try {
           send(controller, { type: 'status', message: 'Connecting to AI...' });
           
-          // STRATEGY 1: Direct Groq streaming (bypasses Vercel timeout)
+          // STRATEGY 1: Shared AI streaming
           {
             send(controller, { type: 'status', message: 'AI is crafting your plan... 🔥' });
             
-            const groqResult = await streamGroqPlan(
+            const streamResult = await streamPlan(
               capturedSystemPrompt,
               capturedUserPrompt,
-              GROQ_API_KEY!
+              request.signal
             );
             
-            if (groqResult) {
-              const result = parsePlanFromText(groqResult.text);
+            if (streamResult) {
+              const result = parsePlanFromText(streamResult.text);
               if (result.plan) {
                 plan = result.plan;
-                aiErrors = [...groqResult.errors, ...result.errors];
+                aiErrors = [...streamResult.errors, ...result.errors];
                 generationSource = 'auto';
               } else {
-                aiErrors = [...groqResult.errors, ...result.errors];
+                aiErrors = [...streamResult.errors, ...result.errors];
               }
             } else if (aiErrors.length === 0) {
               // streamGroqPlan returned null without errors — key might be missing
@@ -2676,7 +2513,7 @@ export async function POST(request: NextRequest) {
                 attempt: 'all-models',
                 stage: 'api_call',
                 model: 'all',
-                error: 'All Groq models failed or returned empty. Check GROQ_API_KEY in Vercel env vars.',
+                error: 'AI plan generation unavailable.',
                 timestamp: new Date().toISOString(),
               });
             }

@@ -1,38 +1,6 @@
-/**
- * Unified AI Service using Groq (OpenAI-compatible API)
- * 
- * Provides AI capabilities:
- * - LLM: Text chat completions (Iron Coach)
- * - VLM: Vision-Language for photo analysis (qwen/qwen3.6-27b via Groq)
- * - Streaming support
- * - Text embeddings: Groq does not offer embeddings — returns zero vectors (RAG gracefully degrades)
- * 
- * Models:
- * - Chat: llama-3.3-70b-versatile (fast, smart)
- * - Vision: qwen/qwen3.6-27b (Groq multimodal vision model)
- * - Embeddings: Groq does not offer embeddings — returns zero vectors (RAG gracefully degrades)
- * 
- * This module is server-side only.
- */
-
 import { buildHybridCoachSystemPrompt } from '@/lib/iron-coach/hybrid/prompt-template';
-
-// ─── Configuration ─────────────────────────────────────────────
-
-const GROQ_API_KEY = process.env.GROQ_API_KEY || '';
-
-// Model names
-const MODEL_NAME = 'llama-3.3-70b-versatile';
-// Vision model: qwen/qwen3.6-27b — Groq's multimodal vision model (image + text).
-// llama-4-scout was deprecated (404); gpt-oss-120b is text-only (400).
-const VISION_MODEL = 'qwen/qwen3.6-27b';
-// Fallback text models — tried in order if primary is rate-limited/overloaded.
-// Each model has a SEPARATE rate limit pool on Groq, so if one is at daily limit,
-// the others likely still have quota.
-const FALLBACK_TEXT_MODELS = [
-  'llama-3.1-8b-instant',    // Llama 3.1 8B — fastest, different rate pool
-];
-// EMBEDDING_MODEL removed — Groq does not offer embeddings
+import { completion, tokens, MODEL_NAME, VISION_MODEL, embeddingEnabled, hasTextProvider } from './providers';
+export { createEmbedding, createEmbeddings } from './providers';
 
 // ─── Timeout ───────────────────────────────────────────────────
 
@@ -151,13 +119,6 @@ interface GroqResponse {
   }>;
 }
 
-interface GroqStreamChunk {
-  choices: Array<{
-    delta: { content?: string };
-    finish_reason: string | null;
-  }>;
-}
-
 // ═══════════════════════════════════════════════════════════════
 // SECURITY: Temperature and token bounds
 // ═══════════════════════════════════════════════════════════════
@@ -182,38 +143,26 @@ function clampMaxTokens(tokens: number): number {
   return Math.min(Math.max(1, tokens), MAX_TOKENS_CAP);
 }
 
-async function callGroqAPI(
-  messages: GroqMessage[],
-  model: string = MODEL_NAME,
-  temperature: number = 0.2,
-  maxTokens: number = 2048,
-  stream: boolean = false,
-): Promise<Response> {
-  // SECURITY: Enforce temperature and token bounds
-  const safeTemperature = clampTemperature(temperature);
-  const safeMaxTokens = clampMaxTokens(maxTokens);
-
-  const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${GROQ_API_KEY}`,
-    },
-    body: JSON.stringify({
-      model,
-      messages,
-      temperature: safeTemperature,
-      max_tokens: safeMaxTokens,
-      stream,
-    }),
-  });
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`AI API error ${response.status}: ${errorText.substring(0, 300)}`);
+async function callGroqAPI(messages: GroqMessage[], model?: string, temperature = 0.2,
+  maxTokens = 2048, stream = false, timeout = AI_TIMEOUT_MS, signal?: AbortSignal) {
+  try {
+    return await completion({
+      messages, temperature: clampTemperature(temperature),
+      max_tokens: clampMaxTokens(maxTokens), stream,
+    }, model, timeout, signal);
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('429') && model !== VISION_MODEL)
+      handleRateLimitError(error);
+    throw error;
   }
+}
 
-  return response;
+async function readText(response: Response): Promise<string> {
+  const result: GroqResponse = await response.json();
+  const content = result.choices?.[0]?.message?.content;
+  if (typeof content !== 'string' || !content.trim()) throw new Error('Empty response from AI');
+  resetRateLimitState();
+  return content;
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -258,47 +207,7 @@ export async function generateChatCompletion(options: ChatCompletionOptions): Pr
       .map(m => ({ role: m.role, content: m.content } as GroqMessage)),
   ];
 
-  // Try primary model, then fallbacks
-  const modelsToTry = [MODEL_NAME, ...FALLBACK_TEXT_MODELS];
-
-  for (const model of modelsToTry) {
-    try {
-      const response = await withTimeout(
-        callGroqAPI(groqMessages, model, temperature, maxTokens),
-        AI_TIMEOUT_MS,
-        'AI request timed out. Please try again.'
-      );
-
-      const result: GroqResponse = await response.json();
-      const content = result.choices?.[0]?.message?.content;
-
-      if (!content) {
-        throw new Error('Empty response from AI');
-      }
-
-      resetRateLimitState();
-      return content;
-    } catch (error) {
-      const errMsg = error instanceof Error ? error.message : String(error);
-      const isRetryable = errMsg.includes('429') || errMsg.includes('rate limit') ||
-                           errMsg.includes('high demand') || errMsg.includes('503') ||
-                           errMsg.includes('overloaded') || errMsg.includes('Too Many') ||
-                           errMsg.includes('400') || errMsg.includes('decommissioned') ||
-                           errMsg.includes('no longer supported');
-
-      if (isRetryable && model !== modelsToTry[modelsToTry.length - 1]) {
-        continue;
-      }
-
-      // Non-rate-limit error or last model failed
-      if (isRetryable) {
-        handleRateLimitError(error instanceof Error ? error : new Error(String(error)));
-      }
-      throw error;
-    }
-  }
-
-  throw new Error('All AI models unavailable. Please try again later.');
+  return readText(await callGroqAPI(groqMessages, undefined, temperature, maxTokens));
 }
 
 /**
@@ -317,74 +226,7 @@ export async function* generateStreamingChatCompletion(
       .map(m => ({ role: m.role, content: m.content } as GroqMessage)),
   ];
 
-  // Try primary model, then fallbacks
-  const modelsToTry = [MODEL_NAME, ...FALLBACK_TEXT_MODELS];
-
-  for (const model of modelsToTry) {
-    try {
-      const response = await withTimeout(
-        callGroqAPI(groqMessages, model, temperature, maxTokens, true),
-        AI_TIMEOUT_MS,
-        'AI stream timed out. Please try again.'
-      );
-
-      const reader = response.body?.getReader();
-      if (!reader) throw new Error('No response stream');
-
-      const decoder = new TextDecoder();
-      let buffer = '';
-      let hasYielded = false;
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed || !trimmed.startsWith('data: ')) continue;
-          const data = trimmed.slice(6);
-          if (data === '[DONE]') continue;
-
-          try {
-            const chunk: GroqStreamChunk = JSON.parse(data);
-            const content = chunk.choices?.[0]?.delta?.content;
-            if (content) {
-              hasYielded = true;
-              yield content;
-            }
-          } catch {
-            // Skip malformed chunks
-          }
-        }
-      }
-
-      if (hasYielded) {
-        resetRateLimitState();
-        return; // Success
-      }
-    } catch (error) {
-      const errMsg = error instanceof Error ? error.message : String(error);
-      const isRetryable = errMsg.includes('429') || errMsg.includes('rate limit') ||
-                           errMsg.includes('high demand') || errMsg.includes('503') ||
-                           errMsg.includes('overloaded') || errMsg.includes('Too Many') ||
-                           errMsg.includes('400') || errMsg.includes('decommissioned') ||
-                           errMsg.includes('no longer supported');
-
-      if (isRetryable && model !== modelsToTry[modelsToTry.length - 1]) {
-        continue;
-      }
-
-      if (isRetryable) {
-        handleRateLimitError(error instanceof Error ? error : new Error(String(error)));
-        throw new Error('AI service is experiencing high demand. Please try again.');
-      }
-      throw error;
-    }
-  }
+  yield* tokens(await callGroqAPI(groqMessages, undefined, temperature, maxTokens, true));
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -563,123 +405,20 @@ export async function generateText(prompt: string, systemPrompt?: string, maxTok
   }
   messages.push({ role: 'user', content: prompt });
 
-  // If a specific model is requested, use it directly (no fallback chain)
-  const modelsToTry = preferredModel ? [preferredModel] : [MODEL_NAME, ...FALLBACK_TEXT_MODELS];
-  const effectiveTimeout = timeoutMs || AI_TIMEOUT_MS;
-
-  for (const model of modelsToTry) {
-    try {
-      const response = await withTimeout(
-        callGroqAPI(messages, model, 0.2, maxTokens),
-        effectiveTimeout,
-        'AI text generation timed out.'
-      );
-
-      const result: GroqResponse = await response.json();
-      const content = result.choices?.[0]?.message?.content;
-      if (!content) throw new Error('Empty response from AI');
-      
-      resetRateLimitState();
-      return content;
-    } catch (error) {
-      const errMsg = error instanceof Error ? error.message : String(error);
-      const isEmpty = errMsg === 'Empty response from AI';
-      const isRetryable = errMsg.includes('429') || errMsg.includes('high demand') || 
-                           errMsg.includes('rate limit') || errMsg.includes('busy') ||
-                           errMsg.includes('503');
-
-      if (isRetryable && model !== modelsToTry[modelsToTry.length - 1]) {
-        continue;
-      }
-
-      // Non-retryable error or last model failed
-      if (isRetryable) {
-        handleRateLimitError(error instanceof Error ? error : new Error(String(error)));
-      }
-      throw error;
-    }
-  }
-
-  throw new Error('All AI models unavailable');
+  return readText(await callGroqAPI(messages, preferredModel, 0.2, maxTokens, false, timeoutMs));
 }
 
 /**
  * Stream text from a simple prompt (with fallback models)
  */
-export async function* streamText(prompt: string, systemPrompt?: string, maxTokens: number = 200): AsyncGenerator<string, void, unknown> {
+export async function* streamText(prompt: string, systemPrompt?: string, maxTokens: number = 200, signal?: AbortSignal): AsyncGenerator<string, void, unknown> {
   const messages: GroqMessage[] = [];
   if (systemPrompt) {
     messages.push({ role: 'system', content: systemPrompt });
   }
   messages.push({ role: 'user', content: prompt });
 
-  // Try primary model first, then fallbacks
-  const modelsToTry = [MODEL_NAME, ...FALLBACK_TEXT_MODELS];
-  
-  for (const model of modelsToTry) {
-    try {
-      const response = await withTimeout(
-        callGroqAPI(messages, model, 0.35, maxTokens, true),
-        AI_TIMEOUT_MS,
-        'AI stream timed out.'
-      );
-
-      const reader = response.body?.getReader();
-      if (!reader) throw new Error('No response stream');
-
-      const decoder = new TextDecoder();
-      let buffer = '';
-      let hasYielded = false;
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed || !trimmed.startsWith('data: ')) continue;
-          const data = trimmed.slice(6);
-          if (data === '[DONE]') continue;
-
-          try {
-            const chunk: GroqStreamChunk = JSON.parse(data);
-            const content = chunk.choices?.[0]?.delta?.content;
-            if (content) {
-              hasYielded = true;
-              yield content;
-            }
-          } catch {
-            // Skip
-          }
-        }
-      }
-
-      if (hasYielded) {
-        resetRateLimitState();
-        return; // Success
-      }
-    } catch (error) {
-      const errMsg = error instanceof Error ? error.message : String(error);
-      const isRetryable = errMsg.includes('429') || errMsg.includes('high demand') || 
-                           errMsg.includes('rate limit') || errMsg.includes('busy') ||
-                           errMsg.includes('503');
-      
-      if (isRetryable && model !== modelsToTry[modelsToTry.length - 1]) {
-        continue; // Try next fallback model
-      }
-      
-      // Non-rate-limit error or last model failed
-      if (isRetryable) {
-        handleRateLimitError(error instanceof Error ? error : new Error(String(error)));
-        throw new Error(`AI service is experiencing high demand. Please try again.`);
-      }
-      throw error;
-    }
-  }
+  yield* tokens(await callGroqAPI(messages, undefined, 0.35, maxTokens, true, AI_TIMEOUT_MS, signal));
 }
 
 /**
@@ -713,28 +452,6 @@ export async function generateWithImage(prompt: string, imageBase64: string, mim
 }
 
 // ═══════════════════════════════════════════════════════════════
-// Embedding Functions (Groq doesn't offer embeddings)
-// ═══════════════════════════════════════════════════════════════
-
-/**
- * Create embeddings for text
- * NOTE: Groq does not offer an embedding API. Returns empty array.
- * RAG functionality gracefully degrades — semantic search won't work,
- * but the app still functions for all other AI features.
- */
-export async function createEmbedding(text: string): Promise<number[]> {
-  return [];
-}
-
-/**
- * Create embeddings for multiple texts in batch
- * NOTE: Groq does not offer an embedding API. Returns empty arrays.
- */
-export async function createEmbeddings(texts: string[]): Promise<number[][]> {
-  return texts.map(() => []);
-}
-
-// ═══════════════════════════════════════════════════════════════
 // Utility Functions
 // ═══════════════════════════════════════════════════════════════
 
@@ -742,7 +459,7 @@ export async function createEmbeddings(texts: string[]): Promise<number[][]> {
  * Check if AI is available
  */
 export function isAIAvailable(): boolean {
-  return !!GROQ_API_KEY;
+  return hasTextProvider();
 }
 
 /**
@@ -761,20 +478,19 @@ export function getRateLimitStatus(): { limited: boolean; waitSeconds: number } 
 export function getAICapabilities() {
   return {
     llm: {
-      available: true,
+      available: hasTextProvider(),
       features: ['chat-completions', 'streaming', 'multi-language'],
       model: MODEL_NAME,
     },
     vlm: {
-      available: true,
+      available: !!process.env.GROQ_API_KEY,
       features: ['photo-analysis', 'body-composition', 'meal-analysis', 'food-labels'],
       model: VISION_MODEL,
     },
     embeddings: {
-      available: false,
-      features: [],
-      dimensions: 0,
-      note: 'Groq does not offer embeddings — RAG gracefully disabled',
+      available: embeddingEnabled(),
+      features: embeddingEnabled() ? ['text-embeddings'] : [],
+      dimensions: embeddingEnabled() ? 1024 : 0,
     },
     rateLimit: {
       maxRetries: MAX_RETRIES,

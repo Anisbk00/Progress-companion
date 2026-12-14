@@ -2,7 +2,7 @@
  * Generate Personalized Experiments API
  * POST /api/experiments/generate
  * 
- * Uses Groq (llama-3.3-70b-versatile) to generate personalized micro-experiments based on user data
+ * Uses Groq (openai/gpt-oss-120b) to generate personalized micro-experiments based on user data
  */
 
 import { NextRequest, NextResponse } from 'next/server';

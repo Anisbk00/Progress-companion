@@ -1,7 +1,7 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 // Supabase Edge Function: analyze-food
 //
-// Analyzes food photos using Groq Vision API (qwen/qwen3.6-27b).
+// Analyzes food photos using Groq Vision API (qwen/qwen3.8-27b).
 // Groq provides <3s inference via LPU architecture.
 //
 // Environment Variables (set in Supabase Dashboard → Settings → Edge Functions → Secrets):
@@ -36,7 +36,7 @@ Important:
 - Always return valid JSON with all fields present
 - Serving size should be in grams for solid foods, ml for liquids`;
 
-const GROQ_VISION_MODEL = "qwen/qwen3.6-27b";
+const GROQ_VISION_MODEL = "qwen/qwen3.8-27b";
 
 Deno.serve(async (req: Request) => {
   // Handle CORS
@@ -119,7 +119,6 @@ Deno.serve(async (req: Request) => {
       mimeType = imgResponse.headers.get("content-type") || "image/jpeg";
     }
 
-    console.log(`[analyze-food] Image received: ${mimeType}, base64 length: ${base64Data.length}`);
 
     // Call Groq Vision API with 30s timeout (Groq is typically <3s)
     const dataUrl = `data:${mimeType};base64,${base64Data}`;
@@ -136,6 +135,7 @@ Deno.serve(async (req: Request) => {
         },
       ],
       temperature: 0.35,
+      reasoning_effort: 'none',
       max_tokens: 2048,
     };
 
@@ -144,6 +144,7 @@ Deno.serve(async (req: Request) => {
 
     try {
       const groqResponse = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        redirect: 'error',
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -156,12 +157,9 @@ Deno.serve(async (req: Request) => {
       clearTimeout(timeoutId);
 
       if (!groqResponse.ok) {
-        const errorData = await groqResponse.text();
-        console.error("[analyze-food] Groq error:", groqResponse.status, errorData);
         return new Response(
           JSON.stringify({
             error: `Groq API error: ${groqResponse.status}`,
-            details: errorData.substring(0, 500),
           }),
           { status: 502, headers: { "Content-Type": "application/json" } }
         );
@@ -171,7 +169,6 @@ Deno.serve(async (req: Request) => {
       const textContent = groqResult.choices?.[0]?.message?.content;
 
       if (!textContent) {
-        console.error("[analyze-food] No content in Groq response:", JSON.stringify(groqResult).substring(0, 500));
         return new Response(
           JSON.stringify({ error: "No analysis result from AI" }),
           { status: 502, headers: { "Content-Type": "application/json" } }
@@ -194,7 +191,6 @@ Deno.serve(async (req: Request) => {
 
       const food = JSON.parse(cleanContent);
 
-      console.log(`[analyze-food] Success: ${food.name} (${food.calories} kcal, confidence: ${food.confidence})`);
 
       return new Response(
         JSON.stringify({
@@ -230,7 +226,6 @@ Deno.serve(async (req: Request) => {
       clearTimeout(timeoutId);
     }
   } catch (error) {
-    console.error("[analyze-food] Error:", error);
 
     if (error instanceof DOMException && error.name === "AbortError") {
       return new Response(
@@ -241,7 +236,7 @@ Deno.serve(async (req: Request) => {
 
     return new Response(
       JSON.stringify({
-        error: error instanceof Error ? error.message : "Failed to analyze food photo",
+        error: "Failed to analyze food photo",
       }),
       { status: 500, headers: { "Content-Type": "application/json" } }
     );

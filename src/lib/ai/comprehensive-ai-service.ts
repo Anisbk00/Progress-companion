@@ -12,7 +12,7 @@
  * 
  * All outputs respect user's language preference from user_settings.language
  * 
- * Uses Groq (llama-3.3-70b-versatile) as the AI provider.
+ * Uses Groq (openai/gpt-oss-120b) as the AI provider.
  */
 
 import { 

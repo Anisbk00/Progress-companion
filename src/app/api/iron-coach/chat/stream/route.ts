@@ -1,3 +1,4 @@
+import { allowCoachRequest } from '@/lib/ai/coach-limit'
 import { NextRequest } from 'next/server'
 import { getSupabaseUser } from '@/lib/supabase/supabase-data'
 import { buildContextPrompt, buildIronCoachContext } from '@/lib/iron-coach/hybrid/context'
@@ -124,6 +125,9 @@ export async function POST(request: NextRequest) {
       })
     }
 
+    if (!allowCoachRequest(user.id)) {
+      return Response.json({ error: 'Daily chat limit reached' }, { status: 429 })
+    }
     const currentSessionId = await ensureSession(supabase, user.id, sessionId, message)
     let currentAIConversationId: string | null = null
 
@@ -209,6 +213,7 @@ export async function POST(request: NextRequest) {
           try {
             finalText = await streamCloudPrompt({
               prompt,
+              userId: user.id,
               signal: request.signal,
               locale,
               userQuestion: message,

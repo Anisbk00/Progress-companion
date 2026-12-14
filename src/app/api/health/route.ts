@@ -18,18 +18,10 @@ export async function GET() {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 5000);
       
-      const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${GROQ_API_KEY}`,
-        },
-        body: JSON.stringify({
-          model: 'llama-3.1-8b-instant',
-          messages: [{ role: 'user', content: 'Say "ok"' }],
-          max_tokens: 5,
-          stream: false,
-        }),
+      const resp = await fetch('https://api.groq.com/openai/v1/models', {
+        headers: { Authorization: 'Bearer ' + GROQ_API_KEY },
+        redirect: 'error',
+        cache: 'no-store',
         signal: controller.signal,
       });
       
@@ -39,8 +31,7 @@ export async function GET() {
         groqStatus = 'ok';
       } else {
         groqStatus = 'error';
-        const errBody = await resp.text().catch(() => '');
-        groqError = `HTTP ${resp.status}: ${errBody.substring(0, 200)}`;
+        groqError = 'HTTP ' + resp.status;
       }
     } catch (err) {
       groqStatus = 'error';

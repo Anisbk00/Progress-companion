@@ -1,8 +1,8 @@
 /**
  * Food Photo Analysis API
  *
- * Uses Groq (qwen/qwen3.6-27b) for vision analysis.
- * Qwen 3.6 27B is a multimodal model supporting image + text input.
+ * Uses Groq (qwen/qwen3.8-27b) for vision analysis.
+ * Qwen 3.8 27B is a multimodal model supporting image + text input.
  *
  * Security: Rate limited, MIME-validated, input-sanitized, error-sanitized.
  *
@@ -38,7 +38,7 @@ const MAX_BASE64_LENGTH = 3_800_000
 const MAX_IMAGE_PIXELS = 4096 * 4096 // 16MP
 
 // ─── AI Prompt ─────────────────────────────────────────────────
-// NOTE: qwen3.6-27b is a reasoning model — it emits <think>...</think>
+// NOTE: qwen3.8-27b is a reasoning model — it emits <think>...</think>
 // blocks before the answer. The parser strips these. The prompt guides
 // the model to reason through portion estimation, cooking methods, and
 // per-item macro calculation BEFORE producing the final JSON.
@@ -183,8 +183,8 @@ async function resizeImageForGroq(imageBase64: string, mimeType: string): Promis
   }
 }
 
-// ─── Internal: Groq Vision Call (qwen/qwen3.6-27b) ────────────
-// Qwen 3.6 27B is Groq's multimodal vision model — accepts image_url input.
+// ─── Internal: Groq Vision Call (qwen/qwen3.8-27b) ────────────
+// Qwen 3.8 27B is Groq's multimodal vision model — accepts image_url input.
 // Confirmed working Aug 2026 (llama-4-scout deprecated, gpt-oss-120b is text-only).
 
 async function callGroqVision(imageBase64: string, mimeType: string): Promise<Record<string, unknown>> {
@@ -200,7 +200,7 @@ async function callGroqVision(imageBase64: string, mimeType: string): Promise<Re
   const dataUrl = `data:${resizedMime};base64,${resizedBase64}`
 
   const requestBody = JSON.stringify({
-      model: 'qwen/qwen3.6-27b',
+      model: 'qwen/qwen3.8-27b',
       messages: [{
         role: 'user',
         content: [
@@ -230,6 +230,7 @@ async function callGroqVision(imageBase64: string, mimeType: string): Promise<Re
   })
 
   const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    redirect: 'error',
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -243,23 +244,8 @@ async function callGroqVision(imageBase64: string, mimeType: string): Promise<Re
     if (response.status === 429) throw new Error('RATE_LIMIT')
     if (response.status === 401) throw new Error('API_KEY_INVALID')
 
-    // Capture the actual Groq error for server-side diagnostics
-    let groqErrorDetail = response.statusText || `HTTP ${response.status}`
-    try {
-      const errorBody = await response.text()
-      groqErrorDetail = errorBody.slice(0, 500) || groqErrorDetail
-    } catch { /* response.text() failed — use statusText */ }
-
-    // Log full detail server-side (visible in Vercel function logs)
-    logger.error('Groq vision API error', {
-      status: response.status,
-      detail: groqErrorDetail,
-      model: 'qwen/qwen3.6-27b',
-    })
-
-    // Throw with status code AND detail so the catch block can surface BOTH to the client
-    // (the detail helps diagnose the exact Groq rejection reason — 400 body explains why)
-    throw new Error(`AI_SERVICE_ERROR:${response.status}:${groqErrorDetail.slice(0, 300)}`)
+    logger.error('Groq vision API error', { status: response.status })
+    throw new Error('AI_SERVICE_ERROR')
   }
 
   const result = await response.json()
@@ -269,15 +255,12 @@ async function callGroqVision(imageBase64: string, mimeType: string): Promise<Re
   const reasoning = message?.reasoning
 
   if (!textContent) {
-    // Log the full raw response so we can see what Groq actually returned
-    logger.error('AI_EMPTY_RESPONSE — raw Groq response', {
+    logger.error('AI_EMPTY_RESPONSE — Groq response metadata', {
       hasChoices: !!result.choices,
       choicesLength: result.choices?.length ?? 0,
       finishReason: result.choices?.[0]?.finish_reason,
       hasReasoning: !!reasoning,
-      reasoningPreview: reasoning ? String(reasoning).slice(0, 300) : null,
       usage: result.usage,
-      rawPreview: JSON.stringify(result).slice(0, 800),
     })
     throw new Error('AI_EMPTY_RESPONSE')
   }
@@ -286,16 +269,15 @@ async function callGroqVision(imageBase64: string, mimeType: string): Promise<Re
   let cleanContent = textContent.trim()
 
   // Log the raw text content for debugging (truncated)
-  logger.info('AI raw textContent preview', {
+  logger.info('AI response size', {
     length: cleanContent.length,
-    preview: cleanContent.slice(0, 500),
   })
 
   if (cleanContent.length > 10_000) {
     throw new Error('AI_RESPONSE_TOO_LARGE')
   }
 
-  // Strip <think>...</think> reasoning blocks (qwen3.6-27b emits these)
+  // Strip <think>...</think> reasoning blocks (qwen3.8-27b emits these)
   cleanContent = cleanContent.replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
 
   // Also strip unclosed <think> blocks (happens when output is truncated mid-reasoning)
@@ -334,7 +316,6 @@ async function callGroqVision(imageBase64: string, mimeType: string): Promise<Re
           partial += '}'.repeat(opens)
           logger.warn('AI response was truncated — auto-closed JSON braces', {
             bracesAdded: opens,
-            preview: partial.slice(0, 300),
           })
         }
         try {
@@ -345,10 +326,7 @@ async function callGroqVision(imageBase64: string, mimeType: string): Promise<Re
       }
 
       // Log what we got so we can see why JSON extraction failed
-      logger.error('AI_INVALID_JSON — no JSON object found', {
-        cleanedPreview: cleanContent.slice(0, 500),
-        originalPreview: textContent.slice(0, 500),
-      })
+      logger.error('AI_INVALID_JSON — no JSON object found')
       throw new Error('AI_INVALID_JSON')
     }
   }
@@ -357,18 +335,14 @@ async function callGroqVision(imageBase64: string, mimeType: string): Promise<Re
   // Validate AI output for XSS/safety before parsing
   const { sanitized, safe } = validateAiOutput(cleanContent)
   if (!safe) {
-    logger.warn('AI output failed safety validation', { warnings: sanitized })
+    logger.warn('AI output failed safety validation')
   }
 
   // Safe JSON parse with prototype pollution protection
   try {
     return JSON.parse(sanitized) as Record<string, unknown>
   } catch (parseErr) {
-    // Log the exact parse error + what we tried to parse
-    logger.error('AI_INVALID_JSON — JSON.parse failed', {
-      parseError: parseErr instanceof Error ? parseErr.message : String(parseErr),
-      sanitizedPreview: sanitized.slice(0, 500),
-    })
+    logger.error('AI_INVALID_JSON — JSON.parse failed')
     throw new Error('AI_INVALID_JSON')
   }
 }
@@ -527,7 +501,7 @@ export async function POST(request: NextRequest) {
     // 6. Parse and validate image (MIME, size, format)
     const { base64Data, mimeType } = parseImage(body)
 
-    // 7. Call AI vision model (Groq qwen3.6-27b)
+    // 7. Call AI vision model (Groq qwen3.8-27b)
     const aiResult = await callGroqVision(base64Data, mimeType)
 
     // 8. Build and return structured response
@@ -536,21 +510,6 @@ export async function POST(request: NextRequest) {
 
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error)
-
-    // Handle AI_SERVICE_ERROR:NNN:detail — surface status + detail to client for debugging
-    if (msg.startsWith('AI_SERVICE_ERROR:')) {
-      const parts = msg.split(':')
-      const aiStatus = parts[1] || 'unknown'
-      const aiDetail = parts.slice(2).join(':') || ''
-      return secureJsonResponse(
-        {
-          error: `AI service error (Groq returned HTTP ${aiStatus})`,
-          detail: aiDetail,
-          code: 'AI_SERVICE_ERROR',
-        },
-        { status: 502 }
-      )
-    }
 
     // Look up known error codes
     const known = ERROR_STATUS_MAP[msg]
@@ -564,7 +523,7 @@ export async function POST(request: NextRequest) {
     }
 
     // Unknown errors — sanitize for client, log internally
-    logger.error('Food photo analysis error', error)
+    logger.error('Food photo analysis failed')
     const safeMessage = sanitizeErrorForClient(error, 'Failed to analyze food photo')
     return secureJsonResponse({ error: safeMessage }, { status: 500 })
   }

@@ -102,7 +102,7 @@ function validateNumbersInResponse(content: string): {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// AI Coach Chat API — Using Groq (llama-3.3-70b-versatile)
+// AI Coach Chat API — Using Groq (openai/gpt-oss-120b)
 // ═══════════════════════════════════════════════════════════════
 export async function POST(request: NextRequest) {
   try {
