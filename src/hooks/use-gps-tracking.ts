@@ -13,6 +13,7 @@
 
 'use client';
 
+import type { Position as NativePosition } from '@capacitor/geolocation';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { isNative, vibrate as capVibrate, checkOnline } from '@/lib/capacitor';
 import {
@@ -51,6 +52,8 @@ import { saveLastKnownPosition } from '@/lib/map-tiles';
 // ═══════════════════════════════════════════════════════════════
 
 import React from 'react';
+
+type GPSPosition = GeolocationPosition | NativePosition;
 
 export interface UseGPSTrackingReturn {
   // State
@@ -306,7 +309,7 @@ export function useGPSTracking(
   // GPS Position Handling with Fusion Engine
   // ═══════════════════════════════════════════════════════════════
   
-  const handlePosition = useCallback((position: GeolocationPosition) => {
+  const handlePosition = useCallback((position: GPSPosition) => {
     // Use refs instead of closure values to avoid stale closure from watchPosition
     const currentSession = sessionRef.current;
     if (!currentSession || currentSession.status !== 'active' || isPausedRef.current) return;
@@ -521,7 +524,7 @@ export function useGPSTracking(
           ? await (await import('@capacitor/geolocation')).Geolocation.getCurrentPosition(options)
           : await new Promise<GeolocationPosition>((resolve, reject) =>
               navigator.geolocation.getCurrentPosition(resolve, reject, options));
-        if (!cancelled) handlePosition(position as GeolocationPosition);
+        if (!cancelled) handlePosition(position);
       } catch {
         if (!cancelled && Date.now() - lastGpsUpdateRef.current >= 12000)
           setGpsError('GPS unavailable. Check precise location and device location settings.');
@@ -838,7 +841,7 @@ export function useGPSTracking(
     let cancelled = false;
     let nativeId: string | null = null;
     let webId: number | null = null;
-    const receive = (position: GeolocationPosition) => {
+    const receive = (position: GPSPosition) => {
       if (!cancelled && !stopping.current) handlePosition(position);
     };
     const options = { enableHighAccuracy: true, timeout: 30000, maximumAge: 0 };
@@ -858,7 +861,7 @@ export function useGPSTracking(
             (position, err) => {
               if (cancelled) return;
               if (err) setGpsError('GPS unavailable. Check location settings.');
-              else if (position) receive(position as GeolocationPosition);
+              else if (position) receive(position);
             });
           if (cancelled) await Geolocation.clearWatch({ id });
           else nativeId = capWatchIdRef.current = id;
