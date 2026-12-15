@@ -135,22 +135,31 @@ function calculateProteinTarget(
   }
 }
 
-export async function buildIronCoachContext(userId: string, question: string): Promise<IronCoachContextSnapshot> {
+export async function buildIronCoachContext(userId: string, question: string, conversationId?: string | null, timeZone = 'UTC'): Promise<IronCoachContextSnapshot> {
   const supabase = await getSupabase();
   const sb = supabase as any;
 
   // Calculate current week dates for weekly plan lookup
-  const today = new Date();
-  const dayOfWeek = today.getDay();
-  const weekStart = new Date(today);
-  weekStart.setDate(today.getDate() - dayOfWeek + (dayOfWeek === 0 ? -6 : 1)); // Monday
-  const weekStartStr = weekStart.toISOString().split('T')[0];
-  const todayStr = today.toISOString().split('T')[0];
+  let calendar: Intl.DateTimeFormat;
+  try {
+    calendar = new Intl.DateTimeFormat('sv-SE', { timeZone });
+  } catch {
+    calendar = new Intl.DateTimeFormat('sv-SE', { timeZone: 'UTC' });
+  }
+  const dayKey = (stamp?: string | null) => {
+    if (!stamp) return undefined;
+    if (stamp.length === 10) return stamp;
+    const instant = new Date(stamp);
+    return Number.isFinite(instant.getTime()) ? calendar.format(instant) : undefined;
+  };
+  const todayStr = calendar.format(new Date());
+  const weekStart = new Date(todayStr);
+  weekStart.setUTCDate(weekStart.getUTCDate() - ((weekStart.getUTCDay() + 6) % 7));
+  const weekStartStr = weekStart.toISOString().slice(0, 10);
 
   // Time windows
   const now = Date.now();
   const sevenDaysAgo = new Date(now - 7 * 24 * 3600 * 1000);
-  const fourteenDaysAgo = new Date(now - 14 * 24 * 3600 * 1000);
   const thirtyDaysAgo = new Date(now - 30 * 24 * 3600 * 1000);
   const sixtyDaysAgo = new Date(now - 60 * 24 * 3600 * 1000);
   const ninetyDaysAgo = new Date(now - 90 * 24 * 3600 * 1000);
@@ -159,7 +168,6 @@ export async function buildIronCoachContext(userId: string, question: string): P
   const [
     profileRes,
     extendedProfileRes,
-    settingsRes,
     goalsRes,
     workoutsRes,
     foodRes7d,
@@ -167,7 +175,6 @@ export async function buildIronCoachContext(userId: string, question: string): P
     insightsRes,
     bodyMetricsRes,
     sleepRes,
-    hydrationRes,
     supplementsRes,
     recentChatRes,
     docs,
@@ -177,7 +184,7 @@ export async function buildIronCoachContext(userId: string, question: string): P
     // User profile (name, age, weight, height, etc.)
     supabase
       .from('profiles')
-      .select('id, name, birthdate, sex, height_cm, weight_kg, activity_level, fitness_level, dietary_restrictions, allergies, avatar_url')
+      .select('id, name, coaching_tone, avatar_url')
       .eq('id', userId)
       .maybeSingle(),
     // Extended user profile (target weight, primary goal, etc.)
@@ -186,25 +193,20 @@ export async function buildIronCoachContext(userId: string, question: string): P
       .select('height_cm, activity_level, fitness_level, dietary_restrictions, allergies, primary_goal, target_weight_kg, target_date, birth_date, biological_sex')
       .eq('user_id', userId)
       .maybeSingle(),
-    // User settings (streak, preferences)
-    supabase
-      .from('user_settings')
-      .select('streak_count, login_streak')
-      .eq('user_id', userId)
-      .maybeSingle(),
     // User goals
     supabase
       .from('goals')
-      .select('goal_type, target_weight_kg, target_date, created_at')
+      .select('goal_type, deadline')
+      .eq('status', 'active')
       .eq('user_id', userId)
       .order('created_at', { ascending: false })
       .limit(3),
-    // Recent workouts (14 days for trend)
+    // Recent workouts (7 days)
     supabase
       .from('workouts')
       .select('calories_burned, started_at, duration_minutes, workout_type, notes')
       .eq('user_id', userId)
-      .gte('started_at', fourteenDaysAgo.toISOString())
+      .gte('started_at', sevenDaysAgo.toISOString())
       .order('started_at', { ascending: false }),
     // Recent food logs (7 days - detailed)
     supabase
@@ -239,32 +241,25 @@ export async function buildIronCoachContext(userId: string, question: string): P
     // Sleep logs (7 days)
     supabase
       .from('sleep_logs')
-      .select('duration_minutes, quality, logged_at')
+      .select('duration_minutes, quality:sleep_score, date')
       .eq('user_id', userId)
-      .gte('logged_at', sevenDaysAgo.toISOString())
-      .order('logged_at', { ascending: false })
+      .gte('date', dayKey(sevenDaysAgo.toISOString())!)
+      .order('date', { ascending: false })
       .limit(7),
-    // Hydration logs (last 7 days)
-    supabase
-      .from('supplement_logs')
-      .select('amount_ml, logged_at')
-      .eq('user_id', userId)
-      .gte('logged_at', sevenDaysAgo.toISOString())
-      .order('logged_at', { ascending: false })
-      .limit(14),
     // User's supplements
     supabase
       .from('supplements')
-      .select('name, dose, timing, frequency')
+      .select('name, dose, timing')
+      .eq('is_active', true)
       .eq('user_id', userId)
       .limit(20),
-    // Recent chat messages (last 10 for memory)
-    sb
-      .from('ai_messages')
+    // Never use another thread as a fallback for an empty conversation.
+    conversationId ? sb.from('ai_messages')
       .select('role, content, created_at')
       .eq('user_id', userId)
+      .eq('conversation_id', conversationId)
       .order('created_at', { ascending: false })
-      .limit(10),
+      .limit(6) : Promise.resolve({ data: [] }),
     // RAG documents
     retrieveContext(userId, question, { usePersonalData: true, maxDocuments: 6, daysWindow: 30 }),
     // AI memory
@@ -281,6 +276,7 @@ export async function buildIronCoachContext(userId: string, question: string): P
 
   const profile = profileRes.data as {
     id: string;
+    coaching_tone?: string | null;
     name?: string | null;
     birthdate?: string | null;
     sex?: string | null;
@@ -296,7 +292,7 @@ export async function buildIronCoachContext(userId: string, question: string): P
   const goals = (goalsRes.data ?? []) as Array<{
     goal_type?: string | null;
     target_weight_kg?: number | null;
-    target_date?: string | null;
+    deadline?: string | null;
   }>;
 
   const workouts = (workoutsRes.data ?? []) as Array<{
@@ -340,14 +336,15 @@ export async function buildIronCoachContext(userId: string, question: string): P
     captured_at?: string | null;
   }>;
 
+  for (const metric of bodyMetrics) {
+    if (metric.metric_type === 'weight' && metric.value && (metric.unit === 'lb' || metric.unit === 'lbs')) {
+      metric.value = Math.round(metric.value * 0.45359237 * 100) / 100;
+      metric.unit = 'kg';
+    }
+  }
   const sleepLogs = (sleepRes.data ?? []) as Array<{
     duration_minutes?: number | null;
     quality?: number | null;
-    logged_at?: string | null;
-  }>;
-
-  const hydrationLogs = (hydrationRes.data ?? []) as Array<{
-    amount_ml?: number | null;
     logged_at?: string | null;
   }>;
 
@@ -365,7 +362,6 @@ export async function buildIronCoachContext(userId: string, question: string): P
   }>;
 
   const extendedProfile = extendedProfileRes.data as Record<string, any> | null;
-  const settings = settingsRes.data as Record<string, any> | null;
 
   const latestGoal = goals[0];
 
@@ -387,7 +383,7 @@ export async function buildIronCoachContext(userId: string, question: string): P
   // CRITICAL: Always ensure today exists in the map even if no food logged (0g = 0g, not missing)
   dailyNutritionMap.set(todayStr, { calories: 0, protein: 0, carbs: 0, fat: 0, meals: [] });
   foodLogsHistorical.forEach((f) => {
-    const date = f.logged_at?.split('T')[0] || 'unknown';
+    const date = dayKey(f.logged_at) || 'unknown';
     if (!dailyNutritionMap.has(date)) {
       dailyNutritionMap.set(date, { calories: 0, protein: 0, carbs: 0, fat: 0, meals: [] });
     }
@@ -436,7 +432,7 @@ export async function buildIronCoachContext(userId: string, question: string): P
           const logDate = f.logged_at ? new Date(f.logged_at).getTime() : 0;
           return logDate >= weekStart.getTime() && logDate < weekEnd.getTime();
         })
-        .map((f) => f.logged_at?.split('T')[0])
+        .map((f) => dayKey(f.logged_at))
     );
     daysLogged = uniqueDays.size;
 
@@ -455,7 +451,7 @@ export async function buildIronCoachContext(userId: string, question: string): P
   const weightHistory = allWeightEntries
     .slice(0, 15)
     .map(m => ({
-      date: (m.captured_at as string)?.split('T')[0] || '',
+      date: dayKey(m.captured_at) || '',
       weightKg: m.value as number,
     }))
     .reverse(); // oldest first
@@ -601,13 +597,13 @@ export async function buildIronCoachContext(userId: string, question: string): P
   const userProfile = {
     // Basic info
     name: resolvedName, // null if no name set — AI uses bro/fam/king
-    age: calculateAge(profile?.birthdate),
-    sex: profile?.sex || null,
+    age: calculateAge(extendedProfile?.birth_date),
+    sex: extendedProfile?.biological_sex || null,
     
     // Body metrics - null means not set, AI should ask or give general advice
     heightCm: profile?.height_cm || extendedProfile?.height_cm || null,
     currentWeightKg: userWeightKg,
-    targetWeightKg: latestGoal?.target_weight_kg || extendedProfile?.target_weight_kg || null,
+    targetWeightKg: extendedProfile?.target_weight_kg || null,
     bodyFatPercent: latestBodyFat?.value || null,
     muscleMassKg: latestMuscleMass?.value || null,
     
@@ -621,7 +617,7 @@ export async function buildIronCoachContext(userId: string, question: string): P
     
     // Goals
     primaryGoal: extendedProfile?.primary_goal || latestGoal?.goal_type || 'general_fitness',
-    goalTargetDate: latestGoal?.target_date || extendedProfile?.target_date || null,
+    goalTargetDate: latestGoal?.deadline || extendedProfile?.target_date || null,
     
     // Calculated targets based on actual data
     proteinTargetDaily,
@@ -639,10 +635,7 @@ export async function buildIronCoachContext(userId: string, question: string): P
     avgSleepHours: avgSleepMinutes ? Math.round(avgSleepMinutes / 60 * 10) / 10 : null,
     avgSleepQuality,
     
-    // Hydration (daily average)
-    avgHydrationMl: hydrationLogs.length > 0
-      ? Math.round(hydrationLogs.reduce((sum, h) => sum + (h.amount_ml ?? 0), 0) / Math.max(1, new Set(hydrationLogs.map(h => h.logged_at?.split('T')[0])).size))
-      : null,
+    avgHydrationMl: null,
     
     // Supplements the user takes
     supplements: supplements.filter(s => s.name).map(s => ({
@@ -652,15 +645,16 @@ export async function buildIronCoachContext(userId: string, question: string): P
     })),
     
     // Streak
-    currentStreak: settings?.streak_count || settings?.login_streak || 0,
+    currentStreak: 0,
     
     // Momentum
     momentumScore,
   };
 
   return {
+    localDate: todayStr,
     // Basic context
-    userGoal: latestGoal?.goal_type ?? 'general_fitness',
+    userGoal: extendedProfile?.primary_goal ?? latestGoal?.goal_type ?? 'general_fitness',
     workoutsThisWeek,
     caloriesBurnedThisWeek,
     proteinAdherencePct,
@@ -669,10 +663,13 @@ export async function buildIronCoachContext(userId: string, question: string): P
     recentInsights,
     retrievalContext,
     memoryContext,
-    ragSnippets: [],
+    ragSnippets: retrievalContext.filter(text => typeof text === 'string').slice(0, 3)
+      .map(text => ({ source: 'context', text, similarity: 0 })),
     
     // Full user profile for AI
     userProfile,
+    coachingTone: profile?.coaching_tone === 'strict' ? 'aggressive'
+      : profile?.coaching_tone === 'encouraging' ? 'supportive' : 'balanced',
     
     // Recent food logs (7 days - detailed)
     recentFoodLogs: foodLogs7d.slice(0, 10).map(f => ({
@@ -702,7 +699,7 @@ export async function buildIronCoachContext(userId: string, question: string): P
       meal: f.meal_type ?? null,
       protein: f.protein ?? null,
       calories: f.calories ?? null,
-      date: f.logged_at?.split('T')[0] || null,
+      date: dayKey(f.logged_at) || null,
     })) as any,
 
     // Recent workouts (14 days)
@@ -718,7 +715,10 @@ export async function buildIronCoachContext(userId: string, question: string): P
     weeklyPlan,
 
     // Recent chat history (for conversational continuity)
-    recentChatHistory: recentChat.slice(0, 4).reverse().map(m => ({
+    recentChatHistory: recentChat
+      .filter(m => m.role === 'user' || m.role === 'assistant')
+      .filter((m, i) => i !== 0 || m.role !== 'user' || m.content !== question)
+      .slice(0, 4).reverse().map(m => ({
       role: m.role || 'user',
       content: m.content || '',
     })),
@@ -726,7 +726,7 @@ export async function buildIronCoachContext(userId: string, question: string): P
 }
 
 export function buildContextPrompt(context: IronCoachContextSnapshot, question: string, locale = 'en', adaptiveBlock?: string): { system: string; user: string } {
-  const systemPrompt = buildHybridCoachSystemPrompt(locale, 'aggressive');
+  const systemPrompt = buildHybridCoachSystemPrompt(locale, context.coachingTone);
   const userPrompt = buildHybridCoachUserPrompt({
     question,
     context,

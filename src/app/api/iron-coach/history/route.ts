@@ -7,17 +7,16 @@ import { getSupabaseUser } from '@/lib/supabase/supabase-data';
  */
 export async function GET(request: NextRequest) {
   try {
-    const { user } = await getSupabaseUser();
+    const { user, supabase } = await getSupabaseUser();
     if (!user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
     const { searchParams } = new URL(request.url);
     const conversationId = searchParams.get('conversationId');
-    const limit = Math.min(parseInt(searchParams.get('limit') || '50'), 100);
+    const limit = Math.min(100, Math.max(1, parseInt(searchParams.get('limit') || '50', 10) || 50));
 
     // Get Supabase client
-    const { supabase } = await getSupabaseUser();
     const sb = supabase as any;
 
     // Get the most recent conversation or a specific one
@@ -53,7 +52,8 @@ export async function GET(request: NextRequest) {
       .from('ai_messages')
       .select('id, role, content, created_at, source, confidence')
       .eq('conversation_id', conversation.id)
-      .order('created_at', { ascending: true })
+      .eq('user_id', user.id)
+      .order('created_at', { ascending: false })
       .limit(limit);
 
     if (msgError) {
@@ -64,7 +64,7 @@ export async function GET(request: NextRequest) {
     }
 
     // Parse message content (some might be JSON wrapped)
-    const parsedMessages = (messages || []).map((msg: any) => {
+    const parsedMessages = (messages || []).reverse().map((msg: any) => {
       let content = msg.content;
       
       // Try to parse JSON content

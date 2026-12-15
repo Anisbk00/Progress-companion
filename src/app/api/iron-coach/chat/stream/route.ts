@@ -1,3 +1,4 @@
+import { buildHybridCoachSystemPrompt } from '@/lib/iron-coach/hybrid/prompt-template'
 import { allowCoachRequest } from '@/lib/ai/coach-limit'
 import { NextRequest } from 'next/server'
 import { getSupabaseUser } from '@/lib/supabase/supabase-data'
@@ -87,14 +88,18 @@ function normalizeError(error: unknown): { status: number; message: string } {
   if (message === 'UNAUTHORIZED') {
     return { status: 401, message: 'Unauthorized' }
   }
-  return { status: 500, message: message || 'Internal server error' }
+  return { status: 500, message: 'Coach unavailable' }
 }
 
 export async function POST(request: NextRequest) {
   try {
     const { supabase, user } = await getSupabaseUser()
     const sb = supabase as any
-    const body = await request.json()
+    const body = await request.json().catch(() => null)
+    if (!body || typeof body.message !== 'string' || body.message.length > 4000) {
+      return Response.json({ error: 'Invalid message' }, { status: 400 })
+    }
+    if (!['en', 'fr', 'ar'].includes(body.locale)) body.locale = 'en'
 
     const {
       message,
@@ -148,6 +153,7 @@ export async function POST(request: NextRequest) {
         conversationId: currentAIConversationId,
         userId: user.id,
         role: 'user',
+        locale,
         content: message,
       }).catch(() => undefined)
     }
@@ -182,71 +188,36 @@ export async function POST(request: NextRequest) {
       async start(controller) {
         let finalText = ''
         let context: any = null;
-        let tokensSent = false;
-
         try {
           // Build context
           let prompt;
           try {
-            context = await buildIronCoachContext(user.id, message)
+            context = await buildIronCoachContext(user.id, message, currentAIConversationId, typeof body.timeZone === 'string' ? body.timeZone : 'UTC')
             prompt = buildContextPrompt(context, message, locale)
-            const promptInfo = typeof prompt === 'object' ? `split system+user, user part length: ${(prompt as any).user?.length}` : `string, length: ${(prompt as string).length}`;
-          } catch (ctxError) {
-            const langNote = locale === 'fr' ? ' Tu DOIS répondre en français UNIQUEMENT.' : locale === 'ar' ? ' You MUST respond ONLY in Arabic.' : '';
-            prompt = `You are Iron Coach, an aggressive no-nonsense fitness and nutrition coach. Be direct and helpful.${langNote} Respond to: ${message}`
+          } catch {
+            prompt = {
+              system: buildHybridCoachSystemPrompt(locale) + ' Personal records are unavailable. Say so if relevant.',
+              user: message,
+            }
           }
 
           controller.enqueue(encodeChunk({
             type: 'meta',
             source: 'cloud_model',
+            sessionId: currentSessionId,
             reason: decision.reason,
             aiConversationId: currentAIConversationId || undefined,
           }))
 
-          
-          // Track if onToken is called
-          const onToken = (token: string) => {
-            tokensSent = true;
-            controller.enqueue(encodeChunk({ type: 'token', token }));
-          };
-          
-          try {
-            finalText = await streamCloudPrompt({
-              prompt,
-              userId: user.id,
-              signal: request.signal,
-              locale,
-              userQuestion: message,
-              onToken,
-            })
-          } catch (streamError) {
-            // Show a friendly message to the user, not raw API errors
-            const fallback = locale === 'fr' ? "💪 Iron Coach a trop de traffic là. Attends un peu et réessaie !" : locale === 'ar' ? "💪 كوتش آيرون مشغول حاليا. حاول مرة ثانية بعد شوية!" : "💪 Iron Coach is experiencing heavy traffic right now. Give me a sec and try again!";
-            for (const ch of fallback) {
-              controller.enqueue(encodeChunk({ type: 'token', token: ch }));
-            }
-            finalText = fallback;
-            tokensSent = true;
-          }
-          
-
-          // CRITICAL: If no tokens were sent but we have text, stream it now
-          if (!tokensSent && finalText && finalText.trim()) {
-            for (const ch of finalText) {
-              controller.enqueue(encodeChunk({ type: 'token', token: ch }));
-            }
-            tokensSent = true;
-          }
-          
-          // If still no tokens, send a fallback message
-          if (!tokensSent) {
-            const fallbackMsg = locale === 'fr' ? "💪 Iron Coach prend une petite pause. Réessaie dans quelques secondes !" : locale === 'ar' ? "💪 كوتش آيرون ياخذ بريك. حاول مرة ثانية بعد ثواني!" : "💪 Iron Coach is taking a quick breather. Try again in a few seconds!";
-            for (const ch of fallbackMsg) {
-              controller.enqueue(encodeChunk({ type: 'token', token: ch }));
-            }
-            finalText = fallbackMsg;
-          }
-
+          finalText = await streamCloudPrompt({
+            prompt,
+            userId: user.id,
+            signal: request.signal,
+            locale,
+            userQuestion: message,
+            onToken: token => controller.enqueue(encodeChunk({ type: 'token', token })),
+          })
+          request.signal.throwIfAborted()
           await sb.from('chat_messages').insert({
             session_id: currentSessionId,
             role: 'assistant',
@@ -258,6 +229,7 @@ export async function POST(request: NextRequest) {
               conversationId: currentAIConversationId,
               userId: user.id,
               role: 'assistant',
+              locale,
               content: finalText,
               source: 'cloud_model',
               routingReason: decision.reason,
@@ -281,7 +253,8 @@ export async function POST(request: NextRequest) {
           controller.enqueue(encodeChunk({ type: 'done', source: 'cloud_model' }))
           controller.close()
         } catch (error) {
-          controller.enqueue(encodeChunk({ type: 'error', error: extractErrorMessage(error) }))
+          if (request.signal.aborted) { controller.close(); return }
+          controller.enqueue(encodeChunk({ type: 'error', error: 'Coach unavailable' }))
           controller.close()
         }
       }

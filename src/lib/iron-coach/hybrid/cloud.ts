@@ -108,30 +108,15 @@ export async function streamCloudPrompt(options: CloudStreamOptions & { locale?:
   }
 
   let fullText = '';
-  try {
-    const stream = streamText(effectiveUserPrompt, effectiveSystemPrompt, 1024, signal);
-    for await (const token of stream) {
-      if (signal?.aborted) return fullText;
-      fullText += token;
-      onToken(token);
-    }
-    
-
-    if (!fullText?.trim()) {
-      const fallback = locale === 'fr' ? "Écoute ! J'ai un petit souci là. Réessaie dans quelques secondes. 💪" : locale === 'ar' ? "اسمع! عندي مشكلة صغيرة. حاول مرة ثانية بعد ثواني. 💪" : "Listen up! I'm having a moment here. Try asking me again in a few seconds. 💪";
-      for (const ch of fallback) onToken(ch);
-      return fallback;
-    }
-
-    if (scope) setCachedPromptResult(scope, effectiveUserPrompt, fullText, undefined, locale);
-    return fullText;
-  } catch {
-    if (signal?.aborted || fullText) return fullText;
-    // NEVER show raw API errors to users — only a friendly message
-    const userFallback = locale === 'fr' ? "💪 Je suis débordé là. Attends un peu et réessaie !" : locale === 'ar' ? "💪 أنا مشغول حاليا. حاول بعد شوية!" : "💪 I'm slammed right now. Give me a sec and try again!";
-    for (const ch of userFallback) onToken(ch);
-    return userFallback;
+  for await (const token of streamText(effectiveUserPrompt, effectiveSystemPrompt, 1024, signal)) {
+    signal?.throwIfAborted();
+    fullText += token;
+    onToken(token);
   }
+  signal?.throwIfAborted();
+  if (!fullText.trim()) throw new Error('Empty response');
+  if (scope) setCachedPromptResult(scope, effectiveUserPrompt, fullText, undefined, locale);
+  return fullText;
 }
 
 /**

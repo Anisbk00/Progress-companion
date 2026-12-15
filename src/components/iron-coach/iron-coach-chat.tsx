@@ -25,7 +25,9 @@ import { apiFetch, getApiUrl } from '@/lib/mobile-api';
 import { useLocale } from '@/lib/i18n/locale-context';
 import { useCurrentTheme } from '@/hooks/use-current-theme';
 import { routeIronCoachRequest } from '@/lib/iron-coach/hybrid/router';
-import type { IronCoachModelSource, IronCoachStreamChunk } from '@/lib/iron-coach/hybrid/types';
+import type { IronCoachModelSource } from '@/lib/iron-coach/hybrid/types';
+import { readCoachStream } from '@/lib/iron-coach/read-stream';
+import { useSupabaseAuth } from '@/lib/supabase/auth-context';
 import {
   cancelLocalModelDownload,
   getLocalModelState,
@@ -692,7 +694,13 @@ function DraggableFAB({ isOpen, onClick, className, theme, styles }: DraggableFA
 // Main Component
 // ═══════════════════════════════════════════════════════════════
 
-export function IronCoach({ className, hideFab }: IronCoachProps) {
+export function IronCoach(props: IronCoachProps) {
+  const { user, isAuthenticated } = useSupabaseAuth();
+  if (!isAuthenticated || !user?.id) return null;
+  return <AccountCoach key={user.id} {...props} />;
+}
+
+function AccountCoach({ className, hideFab }: IronCoachProps) {
   const theme = useCurrentTheme();
   const styles = useMemo(() => getThemeStyles(theme), [theme]);
   const { t, locale } = useLocale();
@@ -706,7 +714,8 @@ export function IronCoach({ className, hideFab }: IronCoachProps) {
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [aiConversationId, setAiConversationId] = useState<string | null>(null);
-  const [abortController, setAbortController] = useState<AbortController | null>(null);
+  const activeRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => activeRequest.current?.abort(), []);
   const [historyLoaded, setHistoryLoaded] = useState(false);
   
   // Model download state
@@ -743,19 +752,20 @@ export function IronCoach({ className, hideFab }: IronCoachProps) {
   // Load chat history when opening - non-blocking
   useEffect(() => {
     // Don't load if not open or already loaded in this session
-    if (!isOpen || historyLoaded) return;
+    if (!isOpen || historyLoaded || isLoading || isClearing) return;
+    let cancelled = false;
     
     // Load history in background (don't block UI)
     const loadHistory = async () => {
       setIsLoadingHistory(true);
       try {
         const response = await apiFetch('/api/iron-coach/history');
-        if (response.ok) {
+        if (!response.ok) throw new Error('History unavailable');
+        if (!cancelled) {
           const data = await response.json();
+          if (cancelled) return;
           
-          if (data.conversation?.id) {
-            setAiConversationId(data.conversation.id);
-          }
+          setAiConversationId(data.conversation?.id ?? null);
           
           if (data.messages?.length > 0) {
             // We have history - load it
@@ -772,27 +782,30 @@ export function IronCoach({ className, hideFab }: IronCoachProps) {
             setMessages([{
               id: 'welcome',
               role: 'assistant',
-              content: "I'm **The Iron Coach** 💀 — your no-nonsense nutrition and fitness weapon. I don't coddle, I FORGE.\n\nI have access to your profile, food logs, workouts, and goals. Ask me about:\n• **Nutrition** — calories, macros, meal plans\n• **Training** — workouts, progress, gains\n• **Your body** — weight trends, composition\n\nStop wasting time. What do you want to fix? ⚡",
+              content: locale === 'fr' ? 'Comment puis-je t’aider avec tes entraînements ou tes repas ?' : locale === 'ar' ? 'كيف يمكنني مساعدتك في التمارين أو التغذية؟' : 'What would you like to work on with your training or nutrition?',
               timestamp: new Date()
             }]);
           }
         }
       } catch (error) {
-        // Show welcome message on error
+        if (cancelled) return;
         setMessages([{
           id: 'welcome',
           role: 'assistant',
-          content: "I'm **The Iron Coach** 💀 — your no-nonsense nutrition and fitness weapon. Ask me about your nutrition, workouts, or body composition. What do you want to fix? ⚡",
+              content: locale === 'fr' ? 'Comment puis-je t’aider avec tes entraînements ou tes repas ?' : locale === 'ar' ? 'كيف يمكنني مساعدتك في التمارين أو التغذية؟' : 'What would you like to work on with your training or nutrition?',
           timestamp: new Date()
         }]);
       } finally {
-        setIsLoadingHistory(false);
-        setHistoryLoaded(true);
+        if (!cancelled) {
+          setIsLoadingHistory(false);
+          setHistoryLoaded(true);
+        }
       }
     };
 
-    loadHistory();
-  }, [isOpen, historyLoaded]);
+    void loadHistory();
+    return () => { cancelled = true; };
+  }, [isOpen, historyLoaded, isLoading, isClearing]);
 
   // Pre-warm weekly plan cache on panel open (non-blocking GET — no generation)
   // The WeeklyPlanner component's loadPlan() handles POST/generation.
@@ -911,6 +924,7 @@ export function IronCoach({ className, hideFab }: IronCoachProps) {
 
   // Clear chat history - actual execution
   const handleClearChat = useCallback(async () => {
+    if (activeRequest.current || !historyLoaded || isClearing) return;
     setIsClearing(true);
     
     try {
@@ -953,7 +967,7 @@ export function IronCoach({ className, hideFab }: IronCoachProps) {
       setIsClearing(false);
       setShowConfirmModal(false);
     }
-  }, []);
+  }, [historyLoaded, isClearing, t]);
 
   // Update plan - actual execution
   const handleUpdatePlan = useCallback(async () => {
@@ -1075,7 +1089,7 @@ export function IronCoach({ className, hideFab }: IronCoachProps) {
 
   // Send message
   const sendMessage = useCallback(async (text: string) => {
-    if (!text.trim() || isLoading) return;
+    if (!text.trim() || isClearing || !historyLoaded || activeRequest.current) return;
 
     const userMessage: Message = {
       id: `user-${Date.now()}`,
@@ -1092,7 +1106,8 @@ export function IronCoach({ className, hideFab }: IronCoachProps) {
     setMessages(prev => [...prev, { id: assistantId, role: 'assistant', content: '', timestamp: new Date() }]);
 
     const controller = new AbortController();
-    setAbortController(controller);
+    activeRequest.current = controller;
+    let limited = false;
 
     try {
       const decision = routeIronCoachRequest({
@@ -1110,6 +1125,7 @@ export function IronCoach({ className, hideFab }: IronCoachProps) {
         });
 
         const fullText = inference.text || '';
+        if (!fullText.trim()) throw new Error('Empty response');
         let built = '';
         
         for (const chunk of fullText.split(/(\s+)/)) {
@@ -1122,7 +1138,8 @@ export function IronCoach({ className, hideFab }: IronCoachProps) {
         const response = await apiFetch('/api/iron-coach/chat/stream', {
           method: 'POST',
           body: JSON.stringify({
-            message: text,
+            message: text.trim(),
+            timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
             sessionId,
             aiConversationId,
             localModelReady,
@@ -1134,19 +1151,14 @@ export function IronCoach({ className, hideFab }: IronCoachProps) {
         });
 
         if (!response.ok) {
-          const errorText = await response.text();
+          limited = response.status === 429;
           throw new Error('AI service temporarily unavailable');
         }
         if (!response.body) {
           throw new Error('No response body');
         }
 
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
         let fullText = '';
-        let receivedAnyData = false;
-
         // Batch streaming token updates via requestAnimationFrame to reduce re-renders
         let pendingText: string | null = null;
         let rafId: number | null = null;
@@ -1168,34 +1180,16 @@ export function IronCoach({ className, hideFab }: IronCoachProps) {
         };
 
         try {
-          while (true) {
-            const { done, value } = await reader.read();
-            
-            if (done) {
-              break;
+          await readCoachStream(response.body, controller.signal, chunk => {
+            if (chunk.type === 'meta') {
+              if (chunk.sessionId) setSessionId(chunk.sessionId);
+              if (chunk.aiConversationId) setAiConversationId(chunk.aiConversationId);
             }
-            
-            receivedAnyData = true;
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop() ?? '';
-
-            for (const line of lines) {
-              if (!line.trim()) continue;
-              try {
-                const chunk: IronCoachStreamChunk = JSON.parse(line);
-                if (chunk.type === 'meta' && chunk.aiConversationId) setAiConversationId(chunk.aiConversationId);
-                if (chunk.type === 'token' && chunk.token) {
-                  fullText += chunk.token;
-                  scheduleFlush(fullText);
-                }
-                if (chunk.type === 'error') {
-                  throw new Error(chunk.error || 'Streaming error');
-                }
-              } catch (parseErr) {
-              }
+            if (chunk.type === 'token' && chunk.token) {
+              fullText += chunk.token;
+              scheduleFlush(fullText);
             }
-          }
+          });
         } finally {
           // Flush any remaining buffered text and cancel pending rAF
           if (rafId !== null) {
@@ -1207,18 +1201,21 @@ export function IronCoach({ className, hideFab }: IronCoachProps) {
             pendingText = null;
           }
         }
-
-        
-        // Diagnostic: check if we got a fallback message instead of AI response
       }
-    } catch (err) {
-      const isAbort = err instanceof DOMException && err.name === 'AbortError';
-      updateAssistantMessage(assistantId, isAbort ? 'Cancelled.' : "💪 Iron Coach is experiencing heavy traffic. Try again in a moment.", 'cloud_model');
+    } catch {
+      const status = controller.signal.aborted
+        ? { en: 'Cancelled.', fr: 'Annulé.', ar: 'تم الإلغاء.' }
+        : limited
+          ? { en: 'Daily chat limit reached. Try again tomorrow.', fr: 'Limite quotidienne atteinte. Réessaie demain.', ar: 'بلغت الحد اليومي. حاول غداً.' }
+          : { en: 'Reply interrupted. Please try again.', fr: 'Réponse interrompue. Réessaie.', ar: 'انقطع الرد. حاول مجدداً.' };
+      setMessages(prev => prev.map(m => m.id === assistantId
+        ? { ...m, content: locale === 'fr' ? status.fr : locale === 'ar' ? status.ar : status.en, source: undefined } : m));
+      setInput(prev => prev || text);
     } finally {
-      setAbortController(null);
+      activeRequest.current = null;
       setIsLoading(false);
     }
-  }, [isLoading, sessionId, aiConversationId, localModelReady, localModelSupported, updateAssistantMessage, locale]);
+  }, [isClearing, historyLoaded, sessionId, aiConversationId, localModelReady, localModelSupported, updateAssistantMessage, locale]);
 
   const handleSubmit = useCallback((e: React.FormEvent) => {
     e.preventDefault();
@@ -1226,9 +1223,8 @@ export function IronCoach({ className, hideFab }: IronCoachProps) {
   }, [input, sendMessage]);
 
   const handleCancel = useCallback(() => {
-    abortController?.abort();
-    setIsLoading(false);
-  }, [abortController]);
+    activeRequest.current?.abort();
+  }, []);
 
   // Swipe-to-dismiss via custom touch handler (avoids passive listener warning)
   const panelRef = useRef<HTMLDivElement>(null);
@@ -1392,7 +1388,7 @@ export function IronCoach({ className, hideFab }: IronCoachProps) {
                             e.stopPropagation();
                             requestClearChat();
                           }}
-                          disabled={isClearing}
+                          disabled={isClearing || isLoading || !historyLoaded}
                           className={cn(
                             "w-full flex items-center gap-3 px-4 py-3 text-left transition-colors",
                             theme === 'gymgirl' ? 'hover:bg-[#1F1B4B] text-[#E4E0F5]' :
@@ -1608,7 +1604,7 @@ export function IronCoach({ className, hideFab }: IronCoachProps) {
                           )}
                         </div>
                         
-                        {message.role === 'assistant' && message.content && message.id !== 'welcome' && (
+                        {message.role === 'assistant' && message.content && message.source && (
                           <div className={cn("flex items-center gap-1.5 mt-2 pt-2 border-t", styles.border)}>
                             <div className={cn("w-1.5 h-1.5 rounded-full", message.source === 'cloud_model' ? styles.sourceCloud : styles.sourceLocal)} />
                             <span className={cn("text-[10px] uppercase tracking-wider", styles.subtitle)}>
@@ -1620,7 +1616,7 @@ export function IronCoach({ className, hideFab }: IronCoachProps) {
                     </motion.div>
                   ))}
 
-                  {isLoading && messages[messages.length - 1]?.content && (
+                  {isLoading && (
                     <div className="flex justify-center">
                       <button onClick={handleCancel} className="text-xs text-red-400 hover:text-red-300 px-3 py-1">{t('coach.stopGenerating')}</button>
                     </div>
@@ -1652,6 +1648,7 @@ export function IronCoach({ className, hideFab }: IronCoachProps) {
                     ref={inputRef}
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
+                    maxLength={4000}
                     onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(input); }}}
                     placeholder={t('coach.placeholder')}
                     rows={1}
@@ -1663,7 +1660,7 @@ export function IronCoach({ className, hideFab }: IronCoachProps) {
 
                 <button
                   type="submit"
-                  disabled={!input.trim() || isLoading}
+                  disabled={!input.trim() || isLoading || isClearing || !historyLoaded}
                   className={cn("w-12 h-12 min-w-[48px] rounded-full flex items-center justify-center transition-all active:scale-95", input.trim() && !isLoading ? cn(styles.sendButton, "text-white") : styles.sendButtonDisabled)}
                   aria-label="Send"
                 >

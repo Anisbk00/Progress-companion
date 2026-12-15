@@ -57,6 +57,8 @@ export interface IronCoachUserProfile {
 }
 
 export interface IronCoachContextSnapshot {
+  localDate?: string;
+  coachingTone?: 'balanced' | 'supportive' | 'aggressive';
   userGoal: string;
   workoutsThisWeek: number;
   caloriesBurnedThisWeek: number;
@@ -190,6 +192,7 @@ export interface IronCoachContextSnapshot {
 }
 
 export interface IronCoachStreamChunk {
+  sessionId?: string;
   type: 'token' | 'done' | 'error' | 'meta';
   token?: string;
   source?: IronCoachModelSource;
