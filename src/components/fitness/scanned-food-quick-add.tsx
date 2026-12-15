@@ -10,6 +10,8 @@
 "use client";
 
 import * as React from "react";
+import { parseGrams } from "@/lib/food-log-helpers";
+import { toast } from "@/hooks/use-toast";
 import { useState, useEffect, useMemo } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -52,7 +54,7 @@ interface ScannedFoodQuickAddProps {
   onClose: () => void;
   food: ScannedFood | null;
   mealType?: MealType;
-  onConfirm: (food: ScannedFood, quantity: number, mealType: MealType) => void;
+  onConfirm: (food: ScannedFood, quantity: number, mealType: MealType) => void | Promise<void>;
 }
 
 const MEAL_CONFIG: Record<MealType, { icon: typeof Coffee; label: string; color: string }> = {
@@ -127,7 +129,8 @@ export function ScannedFoodQuickAdd({
   const { t } = useLocale();
   const [quantity, setQuantity] = useState(100);
   const [selectedMeal, setSelectedMeal] = useState<MealType>(initialMealType);
-  const [customQuantity, setCustomQuantity] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [customQuantity, setCustomQuantity] = useState<string | null>(null);
 
   const mealLabel = (key: string) => {
     const map: Record<string, string> = {
@@ -146,7 +149,7 @@ export function ScannedFoodQuickAdd({
       const timer = setTimeout(() => {
         setQuantity(food.servingSize || 100);
         setSelectedMeal(initialMealType);
-        setCustomQuantity("");
+        setCustomQuantity(null);
       }, 0);
       return () => clearTimeout(timer);
     }
@@ -160,20 +163,19 @@ export function ScannedFoodQuickAdd({
 
   const handleQuantityChange = (delta: number) => {
     setQuantity(prev => Math.max(1, prev + delta));
-    setCustomQuantity('');
+    setCustomQuantity(null);
   };
 
   const handleCustomQuantity = (value: string) => {
     setCustomQuantity(value);
-    const parsed = parseFloat(value);
-    if (!isNaN(parsed) && parsed > 0) {
-      setQuantity(parsed);
-    }
+    setQuantity(parseGrams(value));
   };
 
-  const handleConfirm = () => {
-    if (food && nutrition) {
-      onConfirm(
+  const handleConfirm = async () => {
+    if (!food || !nutrition || saving || !Number.isFinite(quantity) || quantity <= 0) return;
+    setSaving(true);
+    try {
+      await onConfirm(
         {
           ...food,
           calories: nutrition.calories,
@@ -188,6 +190,10 @@ export function ScannedFoodQuickAdd({
         selectedMeal
       );
       onClose();
+    } catch {
+      toast({ title: 'Could not save food. Please try again.', variant: 'destructive' });
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -202,7 +208,7 @@ export function ScannedFoodQuickAdd({
         animate={{ opacity: 1 }}
         exit={{ opacity: 0 }}
         className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm"
-        onClick={onClose}
+        onClick={saving ? undefined : onClose}
       >
         <motion.div
           initial={{ y: "100%" }}
@@ -252,7 +258,7 @@ export function ScannedFoodQuickAdd({
               </div>
 
               <button
-                onClick={onClose}
+                onClick={saving ? undefined : onClose}
                 className="w-8 h-8 rounded-full bg-muted flex items-center justify-center"
               >
                 <X className="w-4 h-4" />
@@ -344,10 +350,10 @@ export function ScannedFoodQuickAdd({
                 <Input
                   type="text"
                   inputMode="decimal"
-                  value={customQuantity || quantity}
+                  value={customQuantity ?? quantity}
                   onChange={e => handleCustomQuantity(e.target.value)}
                   onFocus={(e) => {
-                    if (!customQuantity) {
+                    if (customQuantity === null) {
                       setCustomQuantity(String(quantity));
                       setTimeout(() => e.target.select(), 0);
                     }
@@ -372,7 +378,7 @@ export function ScannedFoodQuickAdd({
                     key={amt}
                     variant={quantity === amt ? "default" : "outline"}
                     size="sm"
-                    onClick={() => { setQuantity(amt); setCustomQuantity(''); }}
+                    onClick={() => { setQuantity(amt); setCustomQuantity(null); }}
                     className={cn(
                       "flex-1 rounded-lg",
                       quantity === amt && "bg-emerald-500 hover:bg-emerald-600"
@@ -424,6 +430,7 @@ export function ScannedFoodQuickAdd({
           {/* Footer — safe-area-inset-bottom + tab bar keeps button above nav bar */}
           <div className="px-6 py-4 border-t border-border bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/60" style={{ paddingBottom: 'calc(56px + max(16px, calc(16px + env(safe-area-inset-bottom, 0px))))' }}>
             <Button
+              disabled={saving || !Number.isFinite(quantity) || quantity <= 0}
               onClick={handleConfirm}
               className="w-full h-12 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white font-medium"
             >

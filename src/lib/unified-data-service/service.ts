@@ -413,6 +413,7 @@ export class UnifiedDataService {
         return await this.cache.getAll<TableRow<T>>(tableName as TableName);
       }
       
+      if (tableName === 'food_logs' && data?.length === 0) return [];
       if (data && data.length > 0) {
         // Update cache
         await this.cache.setAll(tableName as TableName, data as any[]);
@@ -440,8 +441,8 @@ export class UnifiedDataService {
     const now = timestamp();
     const id = generateId();
     
-    if (options?.onQueued && tableName === 'workouts' && !this.userId) {
-      throw new Error('Cannot save a workout without a user');
+    if (options?.onQueued && (tableName === 'workouts' || tableName === 'food_logs') && !this.userId) {
+      throw new Error('Cannot save without a user');
     }
     
     // Create full record with required fields
@@ -515,6 +516,7 @@ export class UnifiedDataService {
           // Keep the summary open for validation and permission errors.
           if (options.onQueued && (/^(22|23|42|PGRST)/.test(errorCode) ||
               (statusCode >= 400 && statusCode < 500 && ![408, 429].includes(statusCode)))) {
+            if (tableName === 'food_logs') await this.cache.remove(tableName, id);
             throw new Error(error.message);
           }
           // CRITICAL FIX: When immediate:true, the caller expects the write to succeed.
@@ -640,6 +642,10 @@ export class UnifiedDataService {
         }
         
         const { data: result, error } = await updateQuery.select().maybeSingle();
+        if (tableName === 'food_logs' && !result) {
+          await this.cache.set(tableName, existing);
+          throw new Error(error?.message ?? 'Food entry unavailable');
+        }
         
         if (error) {
           // CRITICAL FIX: When immediate:true, the caller expects the write to succeed.

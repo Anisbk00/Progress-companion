@@ -9,6 +9,7 @@ import {
 } from '@/lib/personalized-targets';
 import { unifiedDataService } from '@/lib/unified-data-service';
 import { apiFetch } from '@/lib/mobile-api';
+import { supplementRange } from '@/lib/food-log-helpers';
 import { getLocalTodayString, getLocalDayStartISO, getLocalDayEndISO, isoToLocalDateString } from '@/lib/utils';
 import { generateTempId } from '@/lib/offline-storage';
 import { toast } from '@/hooks/use-toast';
@@ -220,6 +221,7 @@ export function NutritionProvider({ children }: { children: React.ReactNode }) {
   // ═══════════════════════════════════════════════════════════════
   const setSelectedFoodDateSafe = useCallback((date: string) => {
     // SYNCHRONOUSLY update the ref so fetchFoodLog reads the correct date
+    if (date === selectedFoodDateRef.current) return;
     selectedFoodDateRef.current = date;
     // Batch state updates as a single transition to reduce re-renders from 3 to 1
     startTransition(() => {
@@ -261,7 +263,7 @@ export function NutritionProvider({ children }: { children: React.ReactNode }) {
 
   // Track if mounted
   const isMounted = useRef(true);
-  useEffect(() => { return () => { isMounted.current = false; }; }, []);
+  useEffect(() => { isMounted.current = true; return () => { isMounted.current = false; }; }, []);
 
   // Store targets in ref
   const targetsRef = useRef(targets);
@@ -556,15 +558,21 @@ export function NutritionProvider({ children }: { children: React.ReactNode }) {
     }
   }, []); // Stable — userIdRef read from ref
 
+  const nutritionRequest = useRef(0);
+  const foodRequest = useRef(0);
   const fetchNutrition = useCallback(async (showLoading = true) => {
     if (!userIdRef.current) {
       setNutritionLoading(false);
       return;
     }
+    const request = ++nutritionRequest.current;
+    const owner = userIdRef.current;
+    const selectedDate = selectedFoodDateRef.current;
+    const current = () => isMounted.current && request === nutritionRequest.current &&
+      owner === userIdRef.current && selectedDate === selectedFoodDateRef.current;
     try {
       if (showLoading) setNutritionLoading(true);
 
-      const selectedDate = selectedFoodDateRef.current;
       const dateStart = getLocalDayStartISO(selectedDate);
       const dateEnd = getLocalDayEndISO(selectedDate);
 
@@ -573,14 +581,14 @@ export function NutritionProvider({ children }: { children: React.ReactNode }) {
           filters: { user_id: userIdRef.current },
           startDate: dateStart,
           endDate: dateEnd,
-          dateField: 'logged_at'
+          dateField: 'logged_at', useCache: false
         }) as Promise<FoodLogRow[]>,
-        apiFetch(`/api/supplement-log?date=${selectedDate}`).then(r => r.ok ? r.json() : { entries: [] }).catch(() => ({ entries: [] }))
+        apiFetch(supplementRange(selectedDate)).then(r => r.ok ? r.json() : { entries: [] }).catch(() => ({ entries: [] }))
       ]);
 
       const totals = foodLogs.reduce((acc, log) => {
         const logDate = isoToLocalDateString(log.logged_at!);
-        if (logDate === selectedDate) {
+        if (log.user_id === owner && logDate === selectedDate) {
           acc.calories += toFiniteNumber(log.calories);
           acc.protein += toFiniteNumber(log.protein);
           acc.carbs += toFiniteNumber(log.carbs);
@@ -594,6 +602,7 @@ export function NutritionProvider({ children }: { children: React.ReactNode }) {
 
       const suppEntries = suppResponse.entries || [];
       for (const entry of suppEntries) {
+        if (!entry.logged_at || isoToLocalDateString(entry.logged_at) !== selectedDate) continue;
         totals.calories += toFiniteNumber(entry.calories);
         totals.protein += toFiniteNumber(entry.protein);
         totals.carbs += toFiniteNumber(entry.carbs);
@@ -602,7 +611,7 @@ export function NutritionProvider({ children }: { children: React.ReactNode }) {
 
       const t = targetsRef.current || DEFAULT_PERSONALIZED_TARGETS;
 
-      if (isMounted.current) {
+      if (current()) {
         setNutrition({
           calories: { current: Math.round(toFiniteNumber(totals.calories)), target: toFiniteNumber(t.dailyCalories, DEFAULT_PERSONALIZED_TARGETS.dailyCalories) },
           protein: { current: Math.round(toFiniteNumber(totals.protein)), target: toFiniteNumber(t.protein, DEFAULT_PERSONALIZED_TARGETS.protein) },
@@ -615,7 +624,7 @@ export function NutritionProvider({ children }: { children: React.ReactNode }) {
       }
     } catch (err) {
     } finally {
-      if (isMounted.current) setNutritionLoading(false);
+      if (current()) setNutritionLoading(false);
     }
   }, []);
 
@@ -624,9 +633,13 @@ export function NutritionProvider({ children }: { children: React.ReactNode }) {
       setFoodLogLoading(false);
       return;
     }
+    const request = ++foodRequest.current;
+    const owner = userIdRef.current;
+    const selectedDate = selectedFoodDateRef.current;
+    const current = () => isMounted.current && request === foodRequest.current &&
+      owner === userIdRef.current && selectedDate === selectedFoodDateRef.current;
     try {
       if (showLoading) setFoodLogLoading(true);
-      const selectedDate = selectedFoodDateRef.current;
       const dateStart = getLocalDayStartISO(selectedDate);
       const dateEnd = getLocalDayEndISO(selectedDate);
 
@@ -637,12 +650,12 @@ export function NutritionProvider({ children }: { children: React.ReactNode }) {
         dateField: 'logged_at',
         orderBy: { field: 'logged_at', direction: 'desc' },
         limit: 200,
-        forceRefresh: true,
+        useCache: false,
         columns: 'id,user_id,food_id,food_name,quantity,unit,calories,protein,carbs,fat,fiber,sugar,sodium,meal_type,logged_at,source,created_at',
       }) as FoodLogRow[];
 
       const dateLogs = logs
-        .filter((log: any) => isoToLocalDateString(log.logged_at!) === selectedDate)
+        .filter((log: any) => log.user_id === owner && isoToLocalDateString(log.logged_at!) === selectedDate)
         .map((log: any) => ({
           id: log.id,
           foodId: (log as any).food_id,
@@ -662,12 +675,12 @@ export function NutritionProvider({ children }: { children: React.ReactNode }) {
           food: null,
         }));
 
-      if (isMounted.current) {
+      if (current()) {
         setFoodLogEntries(dateLogs as any);
       }
     } catch (err) {
     } finally {
-      if (isMounted.current) {
+      if (current()) {
         setFoodLogLoading(false);
         setFoodLogSyncing(false);
       }
@@ -742,7 +755,9 @@ export function NutritionProvider({ children }: { children: React.ReactNode }) {
   }, [processNutritionQueue]);
 
   const addFoodEntry = useCallback(async (entry: Partial<FoodLogEntry> & { foodName?: string }) => {
-    if (!userIdRef.current) return;
+    const owner = userIdRef.current;
+    const day = selectedFoodDateRef.current;
+    if (!owner) throw new Error('Sign in required');
 
     let finalFoodName = entry.foodName;
     if ((!finalFoodName || finalFoodName === 'Unknown Food') && entry.foodId) {
@@ -772,10 +787,12 @@ export function NutritionProvider({ children }: { children: React.ReactNode }) {
       // date the user is viewing. This prevents food from being assigned to past
       // dates when the user navigates away from today after adding food.
       const now = new Date();
-      now.setMilliseconds(now.getMilliseconds() + Math.floor(Math.random() * 999));
+
       loggedAtIso = now.toISOString();
     }
 
+    if (owner !== userIdRef.current || selectedFoodDateRef.current !== day || isoToLocalDateString(loggedAtIso) !== day)
+      throw new Error('Food date changed');
     const calories = entry.calories || 0;
     const protein = entry.protein || 0;
     const carbs = entry.carbs || 0;
@@ -805,6 +822,7 @@ export function NutritionProvider({ children }: { children: React.ReactNode }) {
     addNutrition(calories, protein, carbs, fat, fiber, sugar, sodium);
 
     try {
+      let queued = false;
       const createdRecord = await unifiedDataService.create('food_logs', {
         food_id: entry.foodId ?? null,
         food_name: finalFoodName || 'Unknown Food',
@@ -820,12 +838,16 @@ export function NutritionProvider({ children }: { children: React.ReactNode }) {
         source: entry.source || 'manual',
         meal_type: entry.mealType || 'snack',
         logged_at: loggedAtIso
-      }, { immediate: true });
+      }, { immediate: true, onQueued: () => { queued = true; } });
       setFoodLogEntries(prev => prev.map(e => e.id === tempId ? { ...e, id: createdRecord.id } : e));
       incrementDataVersion();
       markActionTaken('profile:food_logged');
       markActionTaken('realtime:food_logs');
 
+      if (queued) {
+        toast({ title: 'Food saved locally. Waiting to sync.' });
+        return;
+      }
       // Award XP
       try {
         const xpRes = await apiFetch('/api/xp', {
@@ -850,23 +872,21 @@ export function NutritionProvider({ children }: { children: React.ReactNode }) {
       } catch (xpErr) {
         // XP award failed silently
       }
-    } catch (err: any) {
-      const statusCode = err?.status ?? err?.statusCode ?? 0;
-      const errorMessage = String(err?.message ?? '').toLowerCase();
-      if (statusCode === 409 || errorMessage.includes('409') || errorMessage.includes('conflict')) {
-        incrementDataVersion();
-        return;
-      }
+    } catch (err) {
+      if (owner !== userIdRef.current || day !== selectedFoodDateRef.current) throw err;
       setFoodLogEntries(prev => prev.filter(e => e.id !== tempId));
       removeNutrition(calories, protein, carbs, fat, fiber, sugar, sodium);
+      throw err;
     }
   }, [addNutrition, removeNutrition]);
 
   const updateFoodEntry = useCallback(async (id: string, entry: Partial<FoodLogEntry>) => {
-    if (!userIdRef.current) return;
+    const owner = userIdRef.current;
+    const day = selectedFoodDateRef.current;
+    if (!owner) throw new Error('Sign in required');
 
     const originalEntry = foodLogEntriesRef.current.find(e => e.id === id);
-    if (!originalEntry) return;
+    if (!originalEntry) throw new Error('Food entry unavailable');
 
     const updatedEntry = { ...originalEntry, ...entry } as FoodLogEntry;
     setFoodLogEntries(prev => prev.map(e => e.id === id ? updatedEntry : e));
@@ -882,8 +902,8 @@ export function NutritionProvider({ children }: { children: React.ReactNode }) {
     addNutrition(diffCalories, diffProtein, diffCarbs, diffFat, diffFiber, diffSugar, diffSodium);
 
     try {
-      await unifiedDataService.update('food_logs', id, {
-        food_id: entry.foodId ?? null,
+      const saved = await unifiedDataService.update('food_logs', id, {
+        ...(entry.foodId !== undefined ? { food_id: entry.foodId } : {}),
         food_name: entry.foodName,
         quantity: entry.quantity,
         unit: entry.unit,
@@ -896,28 +916,36 @@ export function NutritionProvider({ children }: { children: React.ReactNode }) {
         sodium: entry.sodium,
         meal_type: entry.mealType,
       }, { immediate: true });
+      if (!saved) throw new Error('Food update failed');
       incrementDataVersion();
     } catch (err) {
+      if (owner !== userIdRef.current || day !== selectedFoodDateRef.current) throw err;
       setFoodLogEntries(prev => prev.map(e => e.id === id ? originalEntry : e));
       removeNutrition(diffCalories, diffProtein, diffCarbs, diffFat, diffFiber, diffSugar, diffSodium);
+      throw err;
     }
   }, [addNutrition, removeNutrition]);
 
   const deleteFoodEntry = useCallback(async (id: string) => {
     const entryToDelete = foodLogEntriesRef.current.find(e => e.id === id);
-    if (!entryToDelete) return;
+    const owner = userIdRef.current;
+    const day = selectedFoodDateRef.current;
+    if (!owner || !entryToDelete) throw new Error('Food entry unavailable');
 
     setFoodLogEntries(prev => prev.filter(e => e.id !== id));
     removeNutrition(entryToDelete.calories, entryToDelete.protein, entryToDelete.carbs, entryToDelete.fat, entryToDelete.fiber, entryToDelete.sugar, entryToDelete.sodium);
 
     try {
-      await unifiedDataService.delete('food_logs', id, { immediate: true });
+      const deleted = await unifiedDataService.delete('food_logs', id, { immediate: true });
+      if (!deleted) throw new Error('Food deletion failed');
       incrementDataVersion();
     } catch (err) {
+      if (owner !== userIdRef.current || day !== selectedFoodDateRef.current) throw err;
       setFoodLogEntries(prev => [entryToDelete, ...prev].sort((a, b) =>
         new Date(b.loggedAt).getTime() - new Date(a.loggedAt).getTime()
       ));
       addNutrition(entryToDelete.calories, entryToDelete.protein, entryToDelete.carbs, entryToDelete.fat, entryToDelete.fiber, entryToDelete.sugar, entryToDelete.sodium);
+      throw err;
     }
   }, [addNutrition, removeNutrition]);
 

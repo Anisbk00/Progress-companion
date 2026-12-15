@@ -50,6 +50,7 @@ import { FoodPhotoScanner } from "./food-photo-scanner";
 import { UnifiedFoodScanner } from "./unified-food-scanner";
 import { ScannedFoodQuickAdd } from "./scanned-food-quick-add";
 import type { ScannedFood } from "@/hooks/use-barcode-scanner";
+import { localFoodDay, portionRatio, supplementRange } from "@/lib/food-log-helpers";
 import { toast } from "@/hooks/use-toast";
 import { lockScrollWithPosition } from "@/lib/scroll-lock";
 
@@ -103,6 +104,7 @@ interface Food {
   sugar?: number;
   sodium?: number;
   servingSize: number;
+  loggedPortion?: number;
   servingUnit: string;
   isVerified: boolean;
   tags: string[];
@@ -563,7 +565,7 @@ const DateNavigation = React.memo(function DateNavigation({
 }) {
   // Get today's date - ALWAYS compute fresh on every render to avoid stale closure issues
   // This ensures the date comparison is always accurate even after navigating away and back
-  const today = new Date().toISOString().split('T')[0];
+  const today = localFoodDay();
   const isToday = selectedDate === today;
 
   // Format date for display - computed without useCallback to always use fresh 'today'
@@ -575,8 +577,8 @@ const DateNavigation = React.memo(function DateNavigation({
     const tomorrowDate = new Date(todayDate);
     tomorrowDate.setDate(tomorrowDate.getDate() + 1);
 
-    const yesterdayStr = yesterdayDate.toISOString().split('T')[0];
-    const tomorrowStr = tomorrowDate.toISOString().split('T')[0];
+    const yesterdayStr = localFoodDay(yesterdayDate);
+    const tomorrowStr = localFoodDay(tomorrowDate);
 
     if (dateStr === today) return t('common.today');
     if (dateStr === yesterdayStr) return t('common.yesterday');
@@ -593,14 +595,14 @@ const DateNavigation = React.memo(function DateNavigation({
   const goToPrevious = useCallback(() => {
     const date = new Date(selectedDate + 'T00:00:00');
     date.setDate(date.getDate() - 1);
-    onDateChange(date.toISOString().split('T')[0]);
+    onDateChange(localFoodDay(date));
   }, [selectedDate, onDateChange]);
 
   // Navigate to next day - can only go up to today
   const goToNext = useCallback(() => {
     const date = new Date(selectedDate + 'T00:00:00');
     date.setDate(date.getDate() + 1);
-    onDateChange(date.toISOString().split('T')[0]);
+    onDateChange(localFoodDay(date));
   }, [selectedDate, onDateChange]);
 
   // Can go next only if selectedDate is before today
@@ -753,6 +755,7 @@ const HistorySheet = React.memo(function HistorySheet({
                   return (
                     <button
                       key={day.date}
+                      disabled={day.date > localFoodDay()}
                       onClick={() => onSelectDate(day.date)}
                       className={cn(
                         "flex flex-col items-center gap-1 px-3 py-2.5 rounded-2xl min-w-[60px] transition-all shrink-0",
@@ -1587,6 +1590,8 @@ function SearchFoodSheet({
   useEffect(() => {
     if (!open) return;
     setPage(1);
+    setIsLoadingMore(false);
+    setIsLoading(false);
     setFoods([]);
     setHasMore(false);
     setFetchError(null);
@@ -1597,6 +1602,7 @@ function SearchFoodSheet({
   useEffect(() => {
     if (!open) return;
     
+    let active = true;
     const fetchFoods = async () => {
       const loadingMore = page > 1;
       if (loadingMore) {
@@ -1621,14 +1627,16 @@ function SearchFoodSheet({
         }
         
         const response = await apiFetch(url);
+        if (!active) return;
         if (response.ok) {
           const data = await response.json();
+          if (!active) return;
           const items = mealType === 'supplements' ? (data.supplements || []) : (data.foods || []);
           const canLoadMore = Boolean(data?.pagination?.hasMore);
           setHasMore(canLoadMore);
           setFoods(prev => loadingMore ? [...prev, ...items] : items);
         } else {
-          const errBody = await response.text().catch(() => '');
+
           if (response.status === 401) {
             setFetchError('Sign in required. Please refresh the page.');
           } else {
@@ -1640,12 +1648,14 @@ function SearchFoodSheet({
           setHasMore(false);
         }
       } catch (err) {
+        if (!active) return;
         setFetchError('Network error. Check your connection.');
         if (!loadingMore) {
           setFoods([]);
         }
         setHasMore(false);
       } finally {
+        if (!active) return;
         if (loadingMore) {
           setIsLoadingMore(false);
         } else {
@@ -1657,7 +1667,7 @@ function SearchFoodSheet({
 
     // Debounce search
     const timer = setTimeout(fetchFoods, page === 1 && query ? 300 : 0);
-    return () => clearTimeout(timer);
+    return () => { active = false; clearTimeout(timer); };
   }, [open, query, mealType, page, locale]);
 
   // Infinite scroll: load next page when sentinel becomes visible in results viewport
@@ -1960,7 +1970,7 @@ function QuickAddDialog({
     : food.name;
 
   const isSupplement = mealType === 'supplements';
-  const ratio = isSupplement ? (quantity / (food.servingSize || 1)) : (quantity / 100);
+  const ratio = portionRatio(quantity, food.loggedPortion ?? (isSupplement ? food.servingSize || 1 : 100));
 
   const nutrition = {
     calories: Math.round((food.calories ?? 0) * ratio),
@@ -1975,10 +1985,12 @@ function QuickAddDialog({
   const config = MEAL_CONFIG_STATIC[mealType];
 
   const handleConfirm = async () => {
+    if (isAdding || !ratio) return;
     setIsAdding(true);
     try {
       await onConfirm(food, quantity, mealType);
-      onClose();
+    } catch {
+      toast({ title: 'Could not save food. Please try again.', variant: 'destructive' });
     } finally {
       setIsAdding(false);
     }
@@ -1993,7 +2005,7 @@ function QuickAddDialog({
             {food.isVerified && <Shield className="w-4 h-4 text-emerald-500" />}
           </DialogTitle>
           <DialogDescription>
-            {food.brand || t('foods.generic')} • {food.calories} {t('foods.kcal')} {isSupplement ? t('foods.perServing') : '/ 100g'}
+            {food.brand || t('foods.generic')} • {food.calories} {t('foods.kcal')} {food.loggedPortion ? '/ ' + food.loggedPortion + food.servingUnit : isSupplement ? t('foods.perServing') : '/ 100g'}
           </DialogDescription>
         </DialogHeader>
 
@@ -2034,7 +2046,7 @@ function QuickAddDialog({
                     return;
                   }
                   // Parse and strip leading zeros by converting to number
-                  const num = parseInt(val, 10);
+                  const num = Number(val);
                   setQuantity(isNaN(num) ? 0 : Math.max(0, num));
                 }}
                 onFocus={(e) => {
@@ -2044,7 +2056,7 @@ function QuickAddDialog({
                 aria-label={isSupplement ? "Number of servings" : "Quantity in grams"}
                 className="w-24 h-10 text-center text-lg font-bold bg-muted rounded-xl border-none outline-none"
                 min="0"
-                step={isSupplement ? 1 : 10}
+                step="any"
               />
               <button
                 onClick={() => setQuantity(quantity + (isSupplement ? 1 : 10))}
@@ -2104,7 +2116,7 @@ function QuickAddDialog({
           </Button>
           <Button
             onClick={handleConfirm}
-            disabled={isAdding || quantity <= 0}
+            disabled={isAdding || !ratio}
             className="bg-emerald-500 hover:bg-emerald-600"
           >
             {isAdding ? (
@@ -2182,33 +2194,30 @@ export function FoodsPage() {
     goToToday,
   } = useApp();
 
-  // ── Helper: format a Date as local YYYY-MM-DD ──────────────────────
-  const toLocalDateStr = useCallback((d: Date) => {
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-  }, []);
+  const toLocalDateStr = localFoodDay;
+  const isViewingToday = selectedFoodDate === localFoodDay();
 
-  // Whether the user is viewing today's date (food can only be added for today)
-  const isViewingToday = useMemo(() => {
-    return selectedFoodDate === toLocalDateStr(new Date());
-  }, [selectedFoodDate, toLocalDateStr]);
-  
   // Supplement logs state - fetched from separate supplements table
   const [supplementLogs, setSupplementLogs] = useState<MealEntry[]>([]);
   const [supplementsLoading, setSupplementsLoading] = useState(false);
   
-  // Fetch supplement logs from the supplements table
+  const supplementRequest = useRef(0);
+  const currentDay = useRef(selectedFoodDate);
   const fetchSupplementLogs = useCallback(async () => {
+    if (currentDay.current !== selectedFoodDate) return;
+    const request = ++supplementRequest.current;
     setSupplementsLoading(true);
     try {
-      const response = await apiFetch(`/api/supplement-log?date=${selectedFoodDate}`);
-      if (response.ok) {
-        const data = await response.json();
-        setSupplementLogs(mapSupplementLogEntries(data.entries));
-      } else {
+      const response = await apiFetch(supplementRange(selectedFoodDate));
+      if (!response.ok) throw new Error('Supplement request failed');
+      const data = await response.json();
+      if (request === supplementRequest.current) {
+        setSupplementLogs(mapSupplementLogEntries(data.entries).filter(e => localFoodDay(e.loggedAt) === selectedFoodDate));
       }
-    } catch (err) {
+    } catch {
+      if (request === supplementRequest.current) toast({ title: 'Could not load supplements', variant: 'destructive' });
     } finally {
-      setSupplementsLoading(false);
+      if (request === supplementRequest.current) setSupplementsLoading(false);
     }
   }, [selectedFoodDate]);
 
@@ -2220,8 +2229,11 @@ export function FoodsPage() {
 
   // Fetch supplement logs when date changes
   useEffect(() => {
-    fetchSupplementLogs();
-  }, [fetchSupplementLogs]);
+    currentDay.current = selectedFoodDate;
+    setSupplementLogs([]);
+    void fetchSupplementLogs();
+    return () => { supplementRequest.current++; };
+  }, [fetchSupplementLogs, selectedFoodDate]);
 
   // Compute today's macros from foodLogEntries + supplementLogs for instant optimistic display.
   // This runs synchronously on every render — no effects, no timing issues.
@@ -2287,7 +2299,9 @@ export function FoodsPage() {
   // Uses a single date-range API call instead of 7 sequential calls.
   // All dates are computed in LOCAL timezone to match selectedFoodDate.
   // Refetches on dataVersion change (realtime events) for past days' accuracy.
+  const historyRequest = useRef(0);
   const fetchWeeklyHistory = useCallback(async () => {
+    const request = ++historyRequest.current;
     setHistoryLoading(true);
     try {
       const today = new Date();
@@ -2411,10 +2425,10 @@ export function FoodsPage() {
         });
       }
 
-      setWeeklyHistory(days);
+      if (request === historyRequest.current) setWeeklyHistory(days);
     } catch (err) {
     } finally {
-      setHistoryLoading(false);
+      if (request === historyRequest.current) setHistoryLoading(false);
     }
   }, [toLocalDateStr, locale]);
 
@@ -2536,10 +2550,10 @@ export function FoodsPage() {
   }, [isViewingToday]);
 
   const handleConfirmAdd = useCallback(async (food: Food, quantity: number, meal: MealType) => {
-    if (!isViewingToday) return; // Food can only be added for today
+    if (!isViewingToday && !editingEntry) return;
     // Calculate nutrition values
     const isSupplement = meal === 'supplements';
-    const ratio = isSupplement ? (quantity / (food.servingSize || 1)) : (quantity / 100);
+    const ratio = portionRatio(quantity, food.loggedPortion ?? (isSupplement ? food.servingSize || 1 : 100));
 
     const newCalories = (food.calories * ratio);
     const newProtein = (food.protein * ratio);
@@ -2597,7 +2611,6 @@ export function FoodsPage() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               id: editingEntry.id,
-              supplementId: food.id,
               supplementName: food.name,
               quantity,
               unit: food.servingUnit,
@@ -2649,6 +2662,7 @@ export function FoodsPage() {
           await fetchSupplementLogs();
         }
         toast({ title: 'Error', description: msg, variant: 'destructive' });
+        return;
       }
     } else {
       // Regular food handling
@@ -2659,7 +2673,6 @@ export function FoodsPage() {
       // Check if we're editing an existing entry
       if (editingEntry) {
         await updateFoodEntry(editingEntry.id, {
-          foodId: actualFoodId,
           foodName: food.name,
           quantity,
           unit: food.servingUnit,
@@ -2670,7 +2683,6 @@ export function FoodsPage() {
           fiber: newFiber,
           sugar: newSugar,
           sodium: newSodium,
-          source: foodSource,
           mealType: meal,
         });
         setEditingEntry(null);
@@ -2695,6 +2707,7 @@ export function FoodsPage() {
     }
     
     setQuickAddOpen(false);
+    setEditingEntry(null);
     setSelectedFood(null);
     // Reopen search sheet for quick multi-add workflow
     if (!editingEntry) setSearchSheetOpen(true);
@@ -2710,8 +2723,7 @@ export function FoodsPage() {
           method: 'DELETE',
         });
         if (!response.ok) {
-          // Revert on failure
-          await fetchSupplementLogs();
+
           const errData = await response.json().catch(() => ({}));
           throw new Error(errData.error || 'Failed to delete supplement');
         }
@@ -2719,44 +2731,24 @@ export function FoodsPage() {
         refreshAll();
         toast({ title: t('foods.supplementRemoved') });
       } catch (err) {
+        await fetchSupplementLogs();
         const msg = err instanceof Error ? err.message : 'Unknown error';
         toast({ title: 'Error', description: msg, variant: 'destructive' });
       }
     } else {
       // Delete regular food entry
-      await deleteFoodEntry(entryId);
+      try {
+        await deleteFoodEntry(entryId);
+      } catch {
+        toast({ title: 'Could not delete food. Please try again.', variant: 'destructive' });
+      }
     }
   }, [deleteFoodEntry, fetchSupplementLogs, refreshAll, supplementLogs, t]);
 
   const handleEditEntry = useCallback((entry: MealEntry, mealType: MealType) => {
     setEditingEntry(entry);
 
-    // Normalize macros back to per-base-unit so QuickAddDialog's ratio works correctly.
-    // food_log stores total macros (e.g. 330 cal for 200g), but the Food contract
-    // expects per-100g values for regular foods and per-serving for supplements.
-    // Without this, the dialog's ratio (quantity/100) would double-scale the values.
-    if (mealType === 'supplements') {
-      // Supplements: macros are per-serving, servingSize = entry.quantity keeps ratio correct
-      setSelectedFood({
-        ...entry.food,
-        servingSize: entry.quantity,
-      });
-    } else {
-      // Regular foods: normalize macros back to per-100g base
-      const qty = entry.quantity || 100;
-      const per100Factor = 100 / qty;
-      setSelectedFood({
-        ...entry.food,
-        calories: Math.round((entry.food.calories || 0) * per100Factor),
-        protein: Math.round((entry.food.protein || 0) * per100Factor),
-        carbs: Math.round((entry.food.carbs || 0) * per100Factor),
-        fat: Math.round((entry.food.fat || 0) * per100Factor),
-        fiber: entry.food.fiber ? Math.round(entry.food.fiber * per100Factor) : undefined,
-        sugar: entry.food.sugar ? Math.round(entry.food.sugar * per100Factor) : undefined,
-        sodium: entry.food.sodium ? Math.round(entry.food.sodium * per100Factor) : undefined,
-        servingSize: entry.quantity,
-      });
-    }
+    setSelectedFood({ ...entry.food, servingSize: entry.quantity, loggedPortion: entry.quantity });
 
     setSelectedMealType(mealType);
     setQuickAddOpen(true);
@@ -2767,6 +2759,22 @@ export function FoodsPage() {
     setSelectedMealType(mealType);
     setSearchSheetOpen(true);
   }, [isViewingToday]);
+
+  const saveScannedSupplement = useCallback(async (item: {
+    name: string; calories: number; protein: number; carbs: number; fat: number;
+  }, quantity: number, unit: string) => {
+    const response = await apiFetch('/api/supplement-log', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        supplementName: item.name, quantity, unit, calories: item.calories,
+        protein: item.protein, carbs: item.carbs, fat: item.fat,
+      }),
+    });
+    if (!response.ok) throw new Error('Supplement save failed');
+    await fetchSupplementLogs();
+    refreshAll();
+  }, [fetchSupplementLogs, refreshAll]);
 
   // Handle food photo scan result - Add directly to meal section (NOT to global_foods database)
   const handleFoodPhotoScan = useCallback(async (analyzedFood: AnalyzedFood, mealType: MealType) => {
@@ -2782,26 +2790,30 @@ export function FoodsPage() {
       return;
     }
 
-    // Create a food log entry without a food_id reference.
-    // Photo-scanned foods are NOT in the foods table, so food_id must be null
-    // to avoid FK constraint violation (food_logs.food_id → foods.id).
-    // The food name and nutritional data are stored directly in the log entry.
-    await addFoodEntry({
-      foodId: undefined,
-      foodName: analyzedFood.name,
-      quantity: analyzedFood.servingSize,
-      unit: analyzedFood.servingUnit,
-      calories: analyzedFood.calories,
-      protein: analyzedFood.protein,
-      carbs: analyzedFood.carbs,
-      fat: analyzedFood.fat,
-      fiber: analyzedFood.fiber || 0,
-      sugar: analyzedFood.sugar || 0,
-      sodium: analyzedFood.sodium || 0,
-      source: 'photo',
-      mealType,
-    });
-    
+    try {
+      if (mealType === 'supplements') {
+        await saveScannedSupplement(analyzedFood, analyzedFood.servingSize, analyzedFood.servingUnit);
+      } else {
+        await addFoodEntry({
+          foodId: undefined,
+          foodName: analyzedFood.name,
+          quantity: analyzedFood.servingSize,
+          unit: analyzedFood.servingUnit,
+          calories: analyzedFood.calories,
+          protein: analyzedFood.protein,
+          carbs: analyzedFood.carbs,
+          fat: analyzedFood.fat,
+          fiber: analyzedFood.fiber || 0,
+          sugar: analyzedFood.sugar || 0,
+          sodium: analyzedFood.sodium || 0,
+          source: 'photo',
+          mealType,
+        });
+      }
+    } catch {
+      toast({ title: 'Could not save food. Please try again.', variant: 'destructive' });
+      return;
+    }
     // Close scanner
     setPhotoScannerOpen(false);
     
@@ -2809,7 +2821,7 @@ export function FoodsPage() {
       title: `Added to ${mealConfig[mealType].label}`,
       description: `${analyzedFood.name} - ${analyzedFood.calories} kcal`,
     });
-  }, [addFoodEntry, mealConfig, t, isViewingToday]);
+  }, [addFoodEntry, mealConfig, t, isViewingToday, saveScannedSupplement]);
 
   // Handle barcode scan result - Open quick add dialog
   const handleBarcodeScan = useCallback((food: ScannedFood) => {
@@ -2820,32 +2832,23 @@ export function FoodsPage() {
   // Handle barcode scan confirmation - Add to meal
   const handleBarcodeScanConfirm = useCallback(async (food: ScannedFood, quantity: number, mealType: MealType) => {
     if (!isViewingToday) return; // Food can only be added for today
-    const foodId = food.id || `barcode-${food.barcode}-${Date.now()}`;
-    
-    await addFoodEntry({
-      foodId,
-      foodName: food.name,
-      quantity,
-      unit: 'g',
-      calories: food.calories,
-      protein: food.protein,
-      carbs: food.carbs,
-      fat: food.fat,
-      fiber: food.fiber || 0,
-      sugar: food.sugar || 0,
-      sodium: food.sodium || 0,
-      source: 'barcode',
-      mealType,
-    } as any);
-    
-    setScannedFoodQuickAddOpen(false);
-    setScannedFood(null);
-    
+    if (mealType === 'supplements') {
+      await saveScannedSupplement(food, quantity, 'g');
+    } else {
+      // Barcode IDs do not reference the user-owned foods table.
+      await addFoodEntry({
+        foodName: food.name, quantity, unit: 'g', mealType,
+        calories: food.calories, protein: food.protein, carbs: food.carbs, fat: food.fat,
+        fiber: food.fiber ?? 0, sugar: food.sugar ?? 0, sodium: food.sodium ?? 0,
+        source: 'barcode',
+      });
+    }
+
     toast({
       title: `Added to ${mealConfig[mealType].label}`,
       description: `${food.name} (${quantity}g) - ${food.calories} kcal`,
     });
-  }, [addFoodEntry, mealConfig, isViewingToday]);
+  }, [addFoodEntry, mealConfig, isViewingToday, saveScannedSupplement]);
 
   const handleAddWater = useCallback(async (ml: number) => {
     await addWater(ml);
@@ -2853,6 +2856,14 @@ export function FoodsPage() {
 
   return (
     <div className="min-h-screen gymbro-page-subtle">
+      <DateNavigation selectedDate={selectedFoodDate} onDateChange={setSelectedFoodDate}
+        onGoToToday={goToToday} onOpenHistory={() => setHistorySheetOpen(true)}
+        t={t as any} locale={locale} />
+      {!isViewingToday && (
+        <button type="button" className="block mx-auto py-2 text-sm text-primary" onClick={goToToday}>
+          {t('common.today')}
+        </button>
+      )}
       {/* Smart Header */}
       <SmartHeader
         calories={nutrition.calories}
@@ -2868,6 +2879,7 @@ export function FoodsPage() {
       {/* Divider */}
       <div className="h-2 bg-muted/30" />
 
+      {isViewingToday && <>
       {/* Hydration Tracker */}
       <div className="px-4 py-4">
         <HydrationTracker
@@ -2911,6 +2923,7 @@ export function FoodsPage() {
       {/* Divider */}
       <div className="h-2 bg-muted/30" />
 
+      </>}
       {/* Meal Timeline */}
       <div className="px-4 py-4 space-y-3">
         {meals.map((meal) => (
