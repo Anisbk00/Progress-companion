@@ -1,3 +1,4 @@
+import { estimatedMax } from '@/lib/iron-coach/training-summary';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseUser } from '@/lib/supabase/supabase-data';
 
@@ -311,6 +312,9 @@ export async function POST(request: NextRequest) {
 
     const maxWeightKg = body.maxWeightKg !== undefined && body.maxWeightKg !== '' ? parseFloat(body.maxWeightKg) : null;
     const minWeightKg = body.minWeightKg !== undefined && body.minWeightKg !== '' ? parseFloat(body.minWeightKg) : null;
+    if ([minWeightKg, maxWeightKg].some(v => v !== null && (!Number.isFinite(v) || v < 0 || v > 2000))) {
+      return NextResponse.json({ error: 'Invalid weight range' }, { status: 400 });
+    }
     const reps = Math.max(1, Math.min(parseInt(body.reps || '1') || 1, 100));
     const sets = Math.max(1, Math.min(parseInt(body.sets || '1') || 1, 50));
     const rpe = body.rpe ? Math.max(1, Math.min(parseInt(body.rpe), 10)) : null;
@@ -351,10 +355,7 @@ export async function POST(request: NextRequest) {
     }
 
     // Calculate estimated 1RM (Epley formula)
-    let estimated1rm = body.estimated1rm ? parseFloat(body.estimated1rm) : null;
-    if (!estimated1rm && reps > 0 && reps <= 30 && weightKg > 0) {
-      estimated1rm = parseFloat((weightKg * (1 + reps / 30)).toFixed(2));
-    }
+    const estimated1rm = estimatedMax(weightKg, reps);
 
     // Calculate week_number and year from loggedAt as fallback
     const logDate = new Date(loggedAt);
@@ -368,7 +369,7 @@ export async function POST(request: NextRequest) {
       exercise_name: exerciseName,
       muscle_group: muscleGroup,
       weight_kg: weightKg,
-      max_weight_kg: maxWeightKg !== null && !isNaN(maxWeightKg) ? maxWeightKg : null,
+      max_weight_kg: maxWeightKg ?? weightKg,
       min_weight_kg: minWeightKg !== null && !isNaN(minWeightKg) ? minWeightKg : null,
       reps,
       sets,
@@ -468,8 +469,8 @@ function calculateStats(logs: any[]) {
   const totalVolume = logs.reduce((sum: number, l: any) =>
     sum + ((l.sets || 1) * (l.reps || 1) * (l.weight_kg || 0)), 0);
   const rpeLogs = logs.filter((l: any) => l.rpe);
-  const avgRPE = rpeLogs.length > 0 ? rpeLogs.reduce((sum: number, l: any) => sum + (l.rpe || 0), 0) / rpeLogs.length : 0;
-  const totalSets = logs.reduce((sum: number, l: any) => sum + (l.sets || 1), 0);
+  const avgRPE = rpeLogs.length > 0 ? rpeLogs.reduce((sum: number, l: any) => sum + Number(l.rpe || 0), 0) / rpeLogs.length : 0;
+  const totalSets = logs.reduce((sum: number, l: any) => sum + Number(l.sets || 1), 0);
   const exercises = new Set(logs.map((l: any) => l.exercise_name));
   const prs = logs.filter((l: any) => l.is_pr);
 

@@ -505,7 +505,7 @@ export function WeeklyPlanner({ theme: propTheme }: WeeklyPlannerProps) {
     };
     try {
       const response = await apiFetch(url, history ? { method: 'GET', signal } : {
-        method: 'POST', signal, body: JSON.stringify({ force_regenerate: forceRegenerate }),
+        method: 'POST', signal, body: JSON.stringify({ force_regenerate: forceRegenerate, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }),
       });
       if (signal.aborted) return;
       if (!response.ok) {
@@ -888,7 +888,7 @@ export function WeeklyPlanner({ theme: propTheme }: WeeklyPlannerProps) {
 
             {/* Workout Tab */}
             <TabsContent value="workout" className="flex-1 min-h-0 overflow-y-auto p-4 mt-0">
-              {currentDay.workout ? (
+              {currentDay.is_workout_day !== false && currentDay.workout ? (
                 <div className="space-y-4">
                   {/* Coach Message */}
                   <Card className={cn("border", styles.card)}>
