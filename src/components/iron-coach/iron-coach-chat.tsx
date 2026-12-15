@@ -706,6 +706,7 @@ function AccountCoach({ className, hideFab }: IronCoachProps) {
   const { t, locale } = useLocale();
   
   const [isOpen, setIsOpen] = useState(false);
+  const [visitedPlanner, setVisitedPlanner] = useState(false);
   const [activeTab, setActiveTab] = useState<'progress' | 'planner' | 'chat'>('progress');
   const [showFeatureHint, setShowFeatureHint] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -752,7 +753,7 @@ function AccountCoach({ className, hideFab }: IronCoachProps) {
   // Load chat history when opening - non-blocking
   useEffect(() => {
     // Don't load if not open or already loaded in this session
-    if (!isOpen || historyLoaded || isLoading || isClearing) return;
+    if (!isOpen || activeTab !== 'chat' || historyLoaded || isLoading || isClearing) return;
     let cancelled = false;
     
     // Load history in background (don't block UI)
@@ -805,37 +806,17 @@ function AccountCoach({ className, hideFab }: IronCoachProps) {
 
     void loadHistory();
     return () => { cancelled = true; };
-  }, [isOpen, historyLoaded, isLoading, isClearing]);
+  }, [isOpen, activeTab, historyLoaded, isLoading, isClearing]);
 
-  // Pre-warm weekly plan cache on panel open (non-blocking GET — no generation)
-  // The WeeklyPlanner component's loadPlan() handles POST/generation.
-  // We only do a GET here so the data is warm in the server cache.
-  const autoPlanWeekRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!isOpen) return;
-    const currentWeekStart = startOfWeek(new Date(), { weekStartsOn: 1 });
-    const weekStartStr = format(currentWeekStart, 'yyyy-MM-dd');
-
-    // Skip if we already checked this week in this session
-    if (autoPlanWeekRef.current === weekStartStr) return;
-    autoPlanWeekRef.current = weekStartStr;
-
-    apiFetch(`/api/iron-coach/weekly-planner?week_start=${weekStartStr}`)
-      .then(res => {
-      })
-      .catch(() => { /* Non-blocking, ignore */ });
-  }, [isOpen]);  
-
-  // Focus input on open
-  useEffect(() => {
-    if (isOpen && !isLoadingHistory) {
-      setTimeout(() => inputRef.current?.focus(), 200);
-    }
-  }, [isOpen, isLoadingHistory]);
+    if (!isOpen || activeTab !== 'chat' || isLoadingHistory) return;
+    const timer = setTimeout(() => inputRef.current?.focus(), 200);
+    return () => clearTimeout(timer);
+  }, [isOpen, activeTab, isLoadingHistory]);
 
   // Check local model support
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || activeTab !== 'chat') return;
     getLocalModelState()
       .then((state) => {
         setLocalModelSupported(!!state.supported);
@@ -845,7 +826,7 @@ function AccountCoach({ className, hideFab }: IronCoachProps) {
         setLocalModelSupported(false);
         setLocalModelReady(false);
       });
-  }, [isOpen]);
+  }, [isOpen, activeTab]);
 
   // Model download progress listener
   useEffect(() => {
@@ -856,7 +837,7 @@ function AccountCoach({ className, hideFab }: IronCoachProps) {
     IronCoachNative.addListener('modelDownloadProgress', (event) => {
       if (!mounted) return;
       setDownloadProgress(Math.min(100, Math.max(0, Math.round(event.progress * 100))));
-    }).then((h) => { handle = h; }).catch(() => {});
+    }).then((h) => { if (mounted) handle = h; else void h.remove().catch(() => {}); }).catch(() => {});
 
     return () => {
       mounted = false;
@@ -1303,9 +1284,7 @@ function AccountCoach({ className, hideFab }: IronCoachProps) {
         onClick={() => {
           setIsOpen(true);
           // Show feature hint on first open
-          if (typeof window !== 'undefined' && !localStorage.getItem('ic_hint_dismissed')) {
-            setTimeout(() => setShowFeatureHint(true), 400);
-          }
+          try { if (!localStorage.getItem('ic_hint_dismissed')) setShowFeatureHint(true); } catch {}
         }}
         className={cn((isOpen || hideFab) && "hidden", className)}
         theme={theme}
@@ -1495,7 +1474,7 @@ function AccountCoach({ className, hideFab }: IronCoachProps) {
                 {t('coach.tabs.progress')}
               </button>
               <button
-                onClick={() => setActiveTab('planner')}
+                onClick={() => { setVisitedPlanner(true); setActiveTab('planner'); }}
                 className={cn(
                   "flex-1 flex items-center justify-center gap-2 py-3 text-sm font-medium transition-all",
                   activeTab === 'planner' 
@@ -1527,15 +1506,15 @@ function AccountCoach({ className, hideFab }: IronCoachProps) {
             </div>
 
             {/* Content - Chat, Planner, or Progress */}
-            {activeTab === 'planner' ? (
-              <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            {visitedPlanner && (
+              <div className={activeTab === 'planner' ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'hidden'}>
                 <WeeklyPlanner theme={theme} />
               </div>
-            ) : activeTab === 'progress' ? (
-              <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-                <WeightProgressTracker theme={theme} />
-              </div>
-            ) : (
+            )}
+            <div className={activeTab === 'progress' ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'hidden'}>
+              <WeightProgressTracker active={activeTab === 'progress'} theme={theme} />
+            </div>
+            {activeTab === 'chat' && (
               <>
 
             {/* Model Download Banner */}

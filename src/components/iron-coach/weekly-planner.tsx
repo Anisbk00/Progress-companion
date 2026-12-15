@@ -16,7 +16,7 @@ import {
   Zap, Activity, RefreshCw, Clock,
   ChevronLeft, ChevronRight
 } from 'lucide-react';
-import { subWeeks, addWeeks, startOfWeek, endOfWeek, getISOWeek, getYear, format } from 'date-fns';
+import { subWeeks, addWeeks, startOfWeek, endOfWeek, getISOWeek, getISOWeekYear, format } from 'date-fns';
 import { cn } from '@/lib/utils';
 import { useLocale } from '@/lib/i18n/locale-context';
 import { LOCALE_BCP47 } from '@/lib/i18n/translations';
@@ -464,212 +464,136 @@ export function WeeklyPlanner({ theme: propTheme }: WeeklyPlannerProps) {
   // Week navigation state — same pattern as WeightProgressTracker
   const [currentWeekStart, setCurrentWeekStart] = useState(() => startOfWeek(new Date(), { weekStartsOn: 1 }));
   const currentWeek = getISOWeek(currentWeekStart);
-  const currentYear = getYear(currentWeekStart);
-  const isCurrentWeek = currentWeek === getISOWeek(new Date()) && currentYear === getYear(new Date());
+  const currentYear = getISOWeekYear(currentWeekStart);
+  const isCurrentWeek = currentWeek === getISOWeek(new Date()) && currentYear === getISOWeekYear(new Date());
   const weekLabel = t('planner.weekRange').replace('{start}', formatDateShort(currentWeekStart)).replace('{end}', formatDateShort(endOfWeek(currentWeekStart, { weekStartsOn: 1 })));
 
   const goPrevWeek = useCallback(() => setCurrentWeekStart(d => subWeeks(d, 1)), []);
   const goNextWeek = useCallback(() => setCurrentWeekStart(d => addWeeks(d, 1)), []);
   const goToday = useCallback(() => setCurrentWeekStart(startOfWeek(new Date(), { weekStartsOn: 1 })), []);
 
-  // Ref to track week so we can skip loadPlan if week didn't change
-  const weekStartRef = useRef(currentWeekStart);
-  // Ref for plan state to avoid putting `plan` in loadPlan's dependency array
-  const planRef = useRef<WeeklyPlan | null>(null);
-
-  // Keep planRef in sync with plan state
-  useEffect(() => { planRef.current = plan; }, [plan]);
-
-  const loadPlan = useCallback(async (forceRegenerate = false, weekStartOverride?: Date) => {
-    const targetWeek = weekStartOverride || currentWeekStart;
-    const weekStartStr = format(targetWeek, 'yyyy-MM-dd');
-    
-    if (forceRegenerate) {
-      setIsRegenerating(true);
-    } else {
-      setIsLoading(true);
-    }
+  const pending = useRef<AbortController | null>(null);
+  const loadPlan = useCallback(async (forceRegenerate = false) => {
+    pending.current?.abort();
+    const controller = new AbortController();
+    pending.current = controller;
+    const { signal } = controller;
+    const week = format(currentWeekStart, 'yyyy-MM-dd');
+    const history = week !== format(startOfWeek(new Date(), { weekStartsOn: 1 }), 'yyyy-MM-dd');
+    const url = '/api/iron-coach/weekly-planner?week_start=' + week;
     setError(null);
+    setErrorMessage(null);
     setToastMessage(null);
-    
-    try {
-      // Use POST with force_regenerate: false for initial loads.
-      // This avoids the cascading GET→POST when no cached plan exists:
-      // the server returns a cached plan if available, or generates one.
-      // POST with force_regenerate: true is reserved for user-initiated regenerations.
-      const response = await apiFetch(
-        `/api/iron-coach/weekly-planner?week_start=${weekStartStr}`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ force_regenerate: forceRegenerate }),
-        }
-      );
+    setIsRegenerating(forceRegenerate);
+    setIsLoading(!forceRegenerate);
+    if (!forceRegenerate) {
+      setPlan(null);
+      setSelectedDayIndex(0);
+    }
 
+    const apply = (data: any) => {
+      const days = data?.plan?.daily_plan;
+      if (!data?.success || !Array.isArray(days) || !days.length) throw new Error('Invalid plan');
+      if (signal.aborted) return;
+      setPlan(data.plan);
+      setGenerationSource(data.generation_source || 'cached');
+      setAiErrors(data.ai_errors || null);
+      setRegenerationsRemaining(history ? 0 : data.regenerations_remaining ?? 1);
+      const today = format(new Date(), 'yyyy-MM-dd');
+      setSelectedDayIndex(Math.max(0, days.findIndex(day => day.date === today)));
+      if (data.generation_source === 'template') setToastMessage(t('planner.toast.aiBusyTemplate'));
+    };
+    try {
+      const response = await apiFetch(url, history ? { method: 'GET', signal } : {
+        method: 'POST', signal, body: JSON.stringify({ force_regenerate: forceRegenerate }),
+      });
+      if (signal.aborted) return;
       if (!response.ok) {
-        let data: any;
-        try { data = await response.json(); } catch { throw new Error('Service temporarily unavailable (503)'); }
-        
-        if (data.error === 'regeneration_limit' || data.error === 'generation_limit') {
-          setRegenerationsRemaining(data.regenerations_remaining ?? 0);
+        const data = await response.json().catch(() => null);
+        if (signal.aborted) return;
+        if (data?.error === 'regeneration_limit' || data?.error === 'generation_limit') {
+          setRegenerationsRemaining(0);
+          setErrorMessage(t('planner.error.weeklyLimitReached'));
           setError('regeneration_limit');
-          setErrorMessage(data.message || t('planner.error.weeklyLimitReached'));
           return;
         }
-        throw new Error('AI temporarily unavailable');
+        throw new Error('Planner unavailable');
       }
-
-      // Detect streaming vs JSON response
-      const contentType = response.headers.get('content-type') || '';
-      
-      if (contentType.includes('ndjson') || contentType.includes('stream') || !contentType.includes('json')) {
-        // ═══ STREAMING RESPONSE ═══
-        
-        if (!response.body) {
-          throw new Error('No response body');
+      const type = response.headers.get('content-type') || '';
+      if (type.includes('application/json')) {
+        const data = await response.json();
+        if (signal.aborted) return;
+        if (history && data.success && !data.plan) {
+          setError('no_history');
+          return;
         }
-        
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          
-          buffer += decoder.decode(value, { stream: true });
+        apply(data);
+        return;
+      }
+      if (!response.body) throw new Error('Missing stream');
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      try {
+        while (!signal.aborted) {
+          const { value, done } = await reader.read();
+          if (signal.aborted) return;
+          buffer += decoder.decode(value, { stream: !done });
           const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
-          
+          buffer = done ? '' : lines.pop() || '';
           for (const line of lines) {
             if (!line.trim()) continue;
-            try {
-              const msg = JSON.parse(line);
-              
-              if (msg.type === 'done') {
-                
-                if (msg.success && msg.plan) {
-                  if (forceRegenerate && msg.generation_source === 'template') {
-                    setToastMessage(t('planner.toast.aiBusy'));
-                    setTimeout(() => setToastMessage(null), 4000);
-                  }
-                  // Log AI errors to browser console for diagnostics
-                  if (msg.ai_errors && msg.ai_errors.length > 0) {
-                    msg.ai_errors.forEach((e: any, i: number) => {
-                    });
-                  }
-                  setPlan(msg.plan);
-                  setGenerationSource(msg.generation_source || null);
-                  setAiErrors(msg.ai_errors || null);
-                  setRegenerationsRemaining(msg.regenerations_remaining ?? 1);
-                  const today = new Date().toISOString().split('T')[0];
-                  const todayIndex = msg.plan.daily_plan?.findIndex((d: DailyPlan) => d.date === today);
-                  if (todayIndex >= 0) setSelectedDayIndex(todayIndex);
-                } else {
-                  throw new Error(msg.message || 'Failed to generate plan');
-                }
-              } else if (msg.type === 'error') {
-                throw new Error(msg.message || 'Generation failed');
-              }
-              // type === 'status' is just for progress, no action needed
-            } catch (parseErr) {
-              if ((parseErr as any)?.message && !(parseErr as any).message.includes('JSON')) {
-                throw parseErr;
-              }
-              // Ignore JSON parse errors for status lines
+            const msg = JSON.parse(line);
+            if (msg.type === 'error') throw new Error('Generation failed');
+            if (msg.type === 'done') {
+              apply(msg);
+              return;
             }
           }
+          if (done) throw new Error('Incomplete stream');
         }
-      } else {
-        // ═══ REGULAR JSON RESPONSE (cached plans) ═══
-        let data: any;
-        try {
-          data = await response.json();
-        } catch {
-          throw new Error('Service temporarily unavailable (503)');
-        }
-
-        if (data.success && data.plan) {
-          if (forceRegenerate && data.generation_source === 'template') {
-            setToastMessage(t('planner.toast.aiBusy'));
-            setTimeout(() => setToastMessage(null), 4000);
-          }
-          setPlan(data.plan);
-          setGenerationSource(data.generation_source || (data.cached ? 'cached' : null));
-          setAiErrors(data.ai_errors || null);
-          setRegenerationsRemaining(data.regenerations_remaining ?? 2);
-          const today = new Date().toISOString().split('T')[0];
-          const todayIndex = data.plan.daily_plan?.findIndex((d: DailyPlan) => d.date === today);
-          if (todayIndex >= 0) setSelectedDayIndex(todayIndex);
-        } else if (!data.plan) {
-          // No plan could be returned (shouldn't happen with POST, but guard)
-          throw new Error(data.message || 'No plan available');
-        } else {
-          throw new Error(data.message || 'Failed to generate plan');
-        }
+      } finally {
+        void reader.cancel().catch(() => {});
       }
-    } catch (err) {
-      // Use planRef instead of plan to avoid re-creating loadPlan on every plan change
-      if (!planRef.current) {
-        // Fallback: try to fetch existing plan from DB before showing error
-        try {
-          const fallbackRes = await apiFetch(
-            `/api/iron-coach/weekly-planner?week_start=${format(targetWeek, 'yyyy-MM-dd')}`,
-            { method: 'GET' }
-          );
-          if (fallbackRes.ok) {
-            const fallbackData = await fallbackRes.json();
-            if (fallbackData.success && fallbackData.plan) {
-              setPlan(fallbackData.plan);
-              setGenerationSource(fallbackData.generation_source || 'cached');
-              setRegenerationsRemaining(fallbackData.regenerations_remaining ?? 1);
-              const today = new Date().toISOString().split('T')[0];
-              const todayIndex = fallbackData.plan.daily_plan?.findIndex((d: DailyPlan) => d.date === today);
-              if (todayIndex >= 0) setSelectedDayIndex(todayIndex);
-              if (fallbackData.generation_source === 'template') {
-                setToastMessage(t('planner.toast.aiBusyTemplate'));
-                setTimeout(() => setToastMessage(null), 5000);
-              }
-              return; // Successfully recovered
-            }
-          }
-        } catch {
-          // Fallback also failed — show the error
-        }
-        setError('ai_unavailable');
-        setErrorMessage(t('planner.error.aiUnavailableDesc'));
-      } else {
+    } catch {
+      if (signal.aborted) return;
+      if (forceRegenerate) {
         setToastMessage(t('planner.toast.somethingWrong'));
-        setTimeout(() => setToastMessage(null), 3000);
+        return;
       }
+      if (!history) {
+        try {
+          const cached = await apiFetch(url, { method: 'GET', signal });
+          if (cached.ok) {
+            apply(await cached.json());
+            return;
+          }
+        } catch { /* Show retry below. */ }
+      }
+      if (!signal.aborted) setError('ai_unavailable');
     } finally {
-      setIsLoading(false);
-      setIsRegenerating(false);
+      if (!signal.aborted) {
+        setIsLoading(false);
+        setIsRegenerating(false);
+      }
     }
-  }, [currentWeekStart, regenerationsRemaining]);
+  }, [currentWeekStart, locale]);
 
-  const handleRegenerate = useCallback(() => {
-    if (isRegenerating || regenerationsRemaining <= 0) {
-      return;
-    }
-    loadPlan(true);
-  }, [loadPlan, regenerationsRemaining, isRegenerating]);
+  const handleRegenerate = () => {
+    if (isCurrentWeek && !isRegenerating && regenerationsRemaining > 0) void loadPlan(true);
+  };
 
-  // Load plan when week changes
   useEffect(() => {
-    const prevWeek = weekStartRef.current;
-    const weekStartStr = format(currentWeekStart, 'yyyy-MM-dd');
-    const prevWeekStr = format(prevWeek, 'yyyy-MM-dd');
-    
-    if (weekStartStr !== prevWeekStr) {
-      weekStartRef.current = currentWeekStart;
-      loadPlan(false, currentWeekStart);
-    }
-  }, [currentWeekStart, loadPlan]);
+    setIsLoading(true);
+    const timer = setTimeout(() => { void loadPlan(); }, 0);
+    return () => { clearTimeout(timer); pending.current?.abort(); };
+  }, [loadPlan]);
 
-  // Initial load
   useEffect(() => {
-    loadPlan(false, currentWeekStart);
-  }, []);  
+    if (!toastMessage) return;
+    const timer = setTimeout(() => setToastMessage(null), 4000);
+    return () => clearTimeout(timer);
+  }, [toastMessage]);
 
   const currentDay = plan?.daily_plan[selectedDayIndex];
 
@@ -742,10 +666,21 @@ export function WeeklyPlanner({ theme: propTheme }: WeeklyPlannerProps) {
     );
   }
 
-  // Generation limit error — still show existing plan
-  if (error === 'regeneration_limit' && plan) {
-    // Don't show error banner, just disable button — plan is still valid
-    setError(null);
+  if (!isCurrentWeek && !plan && error) {
+    return (
+      <div className={cn("flex flex-col items-center justify-center h-full gap-3 p-6", styles.container)}>
+        <p className={styles.text}>{weekLabel}</p>
+        <p role="status" className={styles.textMuted}>{error === 'no_history'
+          ? (locale === 'fr' ? 'Aucun programme enregistré cette semaine.' : locale === 'ar' ? 'لا توجد خطة محفوظة لهذا الأسبوع' : 'No plan saved for this week.')
+          : t('planner.error.somethingWrong')}</p>
+        <div className="flex items-center gap-3">
+          <button className="p-3" onClick={goPrevWeek}>−1 {t('planner.week')}</button>
+          <button className="p-3 underline" onClick={goToday}>{t('common.today')}</button>
+          <button className="p-3" onClick={goNextWeek}>+1 {t('planner.week')}</button>
+        </div>
+        {error !== 'no_history' && <button className="p-3" onClick={() => loadPlan()}>{t('planner.error.tryAgain')}</button>}
+      </div>
+    );
   }
 
   // AI unavailable error — only when no plan exists
@@ -756,7 +691,7 @@ export function WeeklyPlanner({ theme: propTheme }: WeeklyPlannerProps) {
         <div className={cn("text-lg font-semibold mb-2", styles.text)}>{t('planner.error.aiUnavailable')}</div>
         <div className={cn("text-sm mb-4 text-center max-w-xs", styles.textMuted)}>{errorMessage || t('planner.error.aiUnavailableDesc')}</div>
         <button
-          onClick={() => { setError(null); setErrorMessage(null); loadPlan(true); }}
+          onClick={() => { setError(null); setErrorMessage(null); loadPlan(); }}
           className={cn(
             "flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium text-white",
             "hover:opacity-80 transition-all",
@@ -778,7 +713,7 @@ export function WeeklyPlanner({ theme: propTheme }: WeeklyPlannerProps) {
         <div className={cn("text-lg font-semibold mb-2", styles.text)}>{t('planner.error.somethingWrong')}</div>
         <div className={cn("text-sm mb-4 text-center max-w-xs", styles.textMuted)}>{errorMessage || t('planner.error.tryAgainLater')}</div>
         <button
-          onClick={() => { setError(null); setErrorMessage(null); loadPlan(false, currentWeekStart); }}
+          onClick={() => { setError(null); setErrorMessage(null); loadPlan(); }}
           className={cn(
             "flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium text-white",
             "hover:opacity-80 transition-all",
@@ -883,7 +818,7 @@ export function WeeklyPlanner({ theme: propTheme }: WeeklyPlannerProps) {
           </div>
           <button
             onClick={handleRegenerate}
-            disabled={isRegenerating || regenerationsRemaining <= 0}
+            hidden={!isCurrentWeek} disabled={!isCurrentWeek || isRegenerating || regenerationsRemaining <= 0}
             className={cn(
               "flex items-center gap-1 shrink-0 px-2.5 py-1 rounded-lg text-[10px] font-medium transition-all",
               "hover:opacity-80 disabled:opacity-40 disabled:cursor-not-allowed",
@@ -905,7 +840,7 @@ export function WeeklyPlanner({ theme: propTheme }: WeeklyPlannerProps) {
       <div className={cn("shrink-0 px-3 py-1.5 border-b", styles.border)}>
         <div className="flex gap-1 overflow-x-auto scrollbar-hide">
           {plan.daily_plan?.map((day, index) => {
-            const today = new Date().toISOString().split('T')[0];
+            const today = format(new Date(), 'yyyy-MM-dd');
             const isToday = day.date === today;
             const isSelected = index === selectedDayIndex;
             

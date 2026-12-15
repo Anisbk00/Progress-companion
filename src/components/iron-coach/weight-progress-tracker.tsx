@@ -24,7 +24,7 @@ import { cn } from "@/lib/utils";
 import { apiFetch } from "@/lib/mobile-api";
 import { useLocale } from "@/lib/i18n/locale-context";
 import { toast } from "sonner";
-import { format, subWeeks, addWeeks, startOfWeek, endOfWeek, getISOWeek, getYear } from "date-fns";
+import { format, subWeeks, addWeeks, startOfWeek, endOfWeek, getISOWeek, getISOWeekYear } from "date-fns";
 
 // ═══════════════════════════════════════════════════════════════
 // Types
@@ -61,6 +61,7 @@ interface ProgressStats {
 }
 
 interface WeightProgressTrackerProps {
+  active?: boolean;
   theme: string;
 }
 
@@ -243,9 +244,9 @@ function PRBadge({ prType, t }: { prType: string | null; t: (key: any) => string
 // Main Component
 // ═══════════════════════════════════════════════════════════════
 
-export function WeightProgressTracker({ theme }: WeightProgressTrackerProps) {
+export function WeightProgressTracker({ theme, active = true }: WeightProgressTrackerProps) {
   const styles = useMemo(() => getAccent(theme), [theme]);
-  const { t } = useLocale();
+  const { t, locale } = useLocale();
   const [logs, setLogs] = useState<WeightLog[]>([]);
   const [prs, setPrs] = useState<WeightLog[]>([]);
   const [stats, setStats] = useState<ProgressStats | null>(null);
@@ -262,30 +263,39 @@ export function WeightProgressTracker({ theme }: WeightProgressTrackerProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const currentWeek = getISOWeek(currentWeekStart);
-  const currentYear = getYear(currentWeekStart);
+  const currentYear = getISOWeekYear(currentWeekStart);
 
-  // Fetch logs
-  const fetchLogs = useCallback(async () => {
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const fetchLogs = () => setRevision(value => value + 1);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
     setIsLoading(true);
-    try {
-      const params = new URLSearchParams({ week: String(currentWeek), year: String(currentYear) });
-      if (activeMuscleFilter) params.set("muscleGroup", activeMuscleFilter);
-      const res = await apiFetch(`/api/iron-coach/progress?${params}`);
-      if (!res.ok) throw new Error("Failed to fetch");
-      const data = await res.json();
-      setLogs(data.logs || []);
-      setStats(data.stats);
-      setPrs(data.prs || []);
-    } catch {
-      setLogs([]);
-      setStats(null);
-      setPrs([]);
-    } finally {
-      setIsLoading(false);
-    }
-  }, [currentWeek, currentYear, activeMuscleFilter]);
-
-  useEffect(() => { fetchLogs(); }, [fetchLogs]);
+    setLoadFailed(false);
+    setLogs([]);
+    setStats(null);
+    setPrs([]);
+    const params = new URLSearchParams({
+      from: currentWeekStart.toISOString(),
+      until: addWeeks(currentWeekStart, 1).toISOString(),
+    });
+    if (activeMuscleFilter) params.set("muscleGroup", activeMuscleFilter);
+    void apiFetch('/api/iron-coach/progress?' + params, { signal })
+      .then(async res => {
+        if (!res.ok) throw new Error('Progress unavailable');
+        const data = await res.json();
+        if (signal.aborted) return;
+        if (!Array.isArray(data.logs)) throw new Error('Invalid progress');
+        setLogs(data.logs);
+        setStats(data.stats);
+        setPrs(data.prs || []);
+      })
+      .catch(() => { if (!signal.aborted) setLoadFailed(true); })
+      .finally(() => { if (!signal.aborted) setIsLoading(false); });
+    return () => controller.abort();
+  }, [currentWeekStart, activeMuscleFilter, revision]);
 
   // Navigation
   const goPrevWeek = () => setCurrentWeekStart((d) => subWeeks(d, 1));
@@ -305,7 +315,7 @@ export function WeightProgressTracker({ theme }: WeightProgressTrackerProps) {
       toast.error(t('progress.toast.nameTooLong'));
     }
 
-    const weight = parseFloat(form.weightKg);
+    const weight = Number(form.weightKg.replace(",", "."));
     if (isNaN(weight) || weight <= 0) {
       errors.weightKg = t('progress.toast.weightPositive');
       toast.error(t('progress.toast.weightPositive'));
@@ -314,8 +324,8 @@ export function WeightProgressTracker({ theme }: WeightProgressTrackerProps) {
       toast.error(t('progress.toast.weightTooHigh'));
     }
 
-    const reps = parseInt(form.reps);
-    if (isNaN(reps) || reps < 1) {
+    const reps = Number(form.reps);
+    if (!Number.isInteger(reps) || reps < 1) {
       errors.reps = t('progress.toast.repsMin');
       toast.error(t('progress.toast.repsMin'));
     } else if (reps > 100) {
@@ -323,8 +333,8 @@ export function WeightProgressTracker({ theme }: WeightProgressTrackerProps) {
       toast.error(t('progress.toast.repsTooHigh'));
     }
 
-    const sets = parseInt(form.sets);
-    if (isNaN(sets) || sets < 1) {
+    const sets = Number(form.sets);
+    if (!Number.isInteger(sets) || sets < 1) {
       errors.sets = t('progress.toast.setsMin');
       toast.error(t('progress.toast.setsMin'));
     } else if (sets > 50) {
@@ -334,20 +344,20 @@ export function WeightProgressTracker({ theme }: WeightProgressTrackerProps) {
 
     // Max/min weight logical checks
     if (form.maxWeightKg !== "" && form.maxWeightKg !== undefined) {
-      const maxW = parseFloat(form.maxWeightKg);
+      const maxW = Number(form.maxWeightKg.replace(",", "."));
       if (!isNaN(maxW) && !isNaN(weight) && weight > 0 && maxW < weight) {
         errors.maxWeightKg = t('progress.toast.maxWeightConflict');
         toast.error(t('progress.toast.maxWeightConflict'), { description: t('progress.toast.maxWeightConflictDesc') });
       }
     }
     if (form.minWeightKg !== "" && form.minWeightKg !== undefined) {
-      const minW = parseFloat(form.minWeightKg);
+      const minW = Number(form.minWeightKg.replace(",", "."));
       if (!isNaN(minW) && !isNaN(weight) && weight > 0 && minW > weight) {
         errors.minWeightKg = t('progress.toast.minWeightConflict');
         toast.error(t('progress.toast.minWeightConflict'), { description: t('progress.toast.minWeightConflictDesc') });
       }
       if (form.maxWeightKg !== "" && form.maxWeightKg !== undefined) {
-        const maxW = parseFloat(form.maxWeightKg);
+        const maxW = Number(form.maxWeightKg.replace(",", "."));
         if (!isNaN(maxW) && !isNaN(minW) && minW > maxW) {
           errors.minWeightKg = t('progress.toast.minMaxConflict');
           toast.error(t('progress.toast.minMaxConflict'));
@@ -397,8 +407,8 @@ export function WeightProgressTracker({ theme }: WeightProgressTrackerProps) {
         restSeconds: parseInt(form.restSeconds) || 90,
         notes: form.notes.trim() || undefined,
       };
-      if (form.maxWeightKg) body.maxWeightKg = parseFloat(form.maxWeightKg);
-      if (form.minWeightKg) body.minWeightKg = parseFloat(form.minWeightKg);
+      if (form.maxWeightKg) body.maxWeightKg = Number(form.maxWeightKg.replace(",", "."));
+      if (form.minWeightKg) body.minWeightKg = Number(form.minWeightKg.replace(",", "."));
       if (form.rpe) body.rpe = parseInt(form.rpe);
 
       const res = await apiFetch("/api/iron-coach/progress", {
@@ -428,6 +438,8 @@ export function WeightProgressTracker({ theme }: WeightProgressTrackerProps) {
 
       setShowForm(false);
       setForm(DEFAULT_LOG);
+      goToday();
+      setActiveMuscleFilter(null);
       fetchLogs();
     } catch (err) {
       toast.error(t('progress.toast.failedSave'));
@@ -478,7 +490,7 @@ export function WeightProgressTracker({ theme }: WeightProgressTrackerProps) {
     return hist;
   }, [logs]);
 
-  const isCurrentWeek = currentWeek === getISOWeek(new Date()) && currentYear === getYear(new Date());
+  const isCurrentWeek = currentWeek === getISOWeek(new Date()) && currentYear === getISOWeekYear(new Date());
   const weekLabel = `${format(currentWeekStart, "MMM d")} – ${format(endOfWeek(currentWeekStart, { weekStartsOn: 1 }), "MMM d")}`;
 
   // ═══════════════════════════════════════════════════════════════
@@ -508,7 +520,7 @@ export function WeightProgressTracker({ theme }: WeightProgressTrackerProps) {
   return (
     <>
       {/* ─── Floating Add Button (portaled to body to escape any parent stacking contexts) ─── */}
-      {!showForm && typeof document !== 'undefined' && createPortal(
+      {!showForm && active && typeof document !== 'undefined' && createPortal(
         <button
           type="button"
           onClick={(e) => { e.stopPropagation(); handleOpenForm(); }}
@@ -542,7 +554,7 @@ export function WeightProgressTracker({ theme }: WeightProgressTrackerProps) {
             </p>
             <p className="text-[11px] text-muted-foreground">{weekLabel}</p>
           </div>
-          <button onClick={goNextWeek} className={cn("p-2 rounded-lg active:scale-95 transition-all", isCurrentWeek ? "bg-muted/10 opacity-30 pointer-events-none" : "bg-muted/30")}>
+          <button onClick={goNextWeek} disabled={isCurrentWeek} className={cn("p-2 rounded-lg active:scale-95 transition-all", isCurrentWeek ? "bg-muted/10 opacity-30 pointer-events-none" : "bg-muted/30")}>
             <ChevronRight className="w-4 h-4 text-muted-foreground" />
           </button>
           {!isCurrentWeek && (
@@ -632,7 +644,13 @@ export function WeightProgressTracker({ theme }: WeightProgressTrackerProps) {
         )}
 
         {/* ─── Empty State ─── */}
-        {!isLoading && logs.length === 0 && (
+        {loadFailed && (
+          <div role="alert" className="p-6 text-center">
+            <p>{locale === 'fr' ? 'Impossible de charger la progression.' : locale === 'ar' ? 'تعذر تحميل التقدم' : 'Could not load progress.'}</p>
+            <button className="mt-2 p-3 underline" onClick={fetchLogs}>{t('planner.error.tryAgain')}</button>
+          </div>
+        )}
+        {!isLoading && !loadFailed && logs.length === 0 && (
           <motion.div
             initial={{ opacity: 0, scale: 0.95 }}
             animate={{ opacity: 1, scale: 1 }}
@@ -758,7 +776,7 @@ export function WeightProgressTracker({ theme }: WeightProgressTrackerProps) {
       {/* ─── Floating Add Button is mounted via useEffect above ─── */}
 
       {/* ─── Delete Confirmation ─── */}
-      {typeof document !== 'undefined' && createPortal(
+      {active && typeof document !== 'undefined' && createPortal(
         <AnimatePresence>
           {deleteConfirm && (
             <motion.div
@@ -801,7 +819,7 @@ export function WeightProgressTracker({ theme }: WeightProgressTrackerProps) {
       )}
 
       {/* ─── Log Entry Form ─── */}
-      {typeof document !== 'undefined' && createPortal(
+      {active && typeof document !== 'undefined' && createPortal(
         <AnimatePresence>
           {showForm && (
             <motion.div

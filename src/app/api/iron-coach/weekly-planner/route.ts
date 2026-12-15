@@ -2636,7 +2636,7 @@ export async function GET(request: NextRequest) {
     const weekStartStr = weekStart.toISOString().split('T')[0];
 
     // Fetch existing plan (prefer AI-generated over others)
-    const { data: plans } = await sb
+    const { data: plans, error: readError } = await sb
       .from('weekly_plans')
       .select('*')
       .eq('user_id', user.id)
@@ -2645,8 +2645,10 @@ export async function GET(request: NextRequest) {
       .order('created_at', { ascending: false })
       .limit(3);
 
+    if (readError) return NextResponse.json({ error: 'Planner unavailable' }, { status: 503 });
+
     // Prefer AI-generated plan, then template, then most recent
-    const plan = plans?.find((p: any) => p.generation_source === 'auto' || p.generation_source === 'regenerate')
+    const plan = plans?.find((p: any) => p.generation_source === 'ai' || p.generation_source === 'auto' || p.generation_source === 'regenerate')
       || plans?.find((p: any) => p.generation_source === 'template')
       || plans?.[0]
       || null;

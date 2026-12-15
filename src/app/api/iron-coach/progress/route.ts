@@ -183,7 +183,7 @@ async function ensureTableExists(): Promise<boolean> {
  */
 export async function GET(request: NextRequest) {
   try {
-    const { user } = await getSupabaseUser();
+    const { user, supabase } = await getSupabaseUser();
     if (!user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
@@ -192,7 +192,6 @@ export async function GET(request: NextRequest) {
     }
 
     const { searchParams } = new URL(request.url);
-    const { supabase } = await getSupabaseUser();
     const sb = supabase as any;
 
     const week = searchParams.get('week');
@@ -202,24 +201,37 @@ export async function GET(request: NextRequest) {
     const limit = Math.min(parseInt(searchParams.get('limit') || '100'), 200);
     const offset = parseInt(searchParams.get('offset') || '0');
 
-    let query = sb
-      .from('weight_progress_logs')
-      .select('*')
-      .eq('user_id', user.id)
-      .order('logged_at', { ascending: false })
-      .range(offset, offset + limit - 1);
+    const from = searchParams.has('from') ? new Date(searchParams.get('from')!) : null;
+    const until = searchParams.has('until') ? new Date(searchParams.get('until')!) : null;
+    if (from || until) {
+      const hours = from && until ? (until.getTime() - from.getTime()) / 3600000 : NaN;
+      if (!Number.isFinite(hours) || hours < 165 || hours > 171) {
+        return NextResponse.json({ error: 'Invalid weekly interval' }, { status: 400 });
+      }
+    }
+    const loadWeek = () => {
+      let query = sb
+        .from('weight_progress_logs')
+        .select('*')
+        .eq('user_id', user.id)
+        .order('logged_at', { ascending: false })
+        .range(offset, offset + limit - 1);
 
-    if (week && year) {
-      query = query.eq('week_number', parseInt(week)).eq('year', parseInt(year));
-    }
-    if (exercise) {
-      query = query.ilike('exercise_name', `%${exercise}%`);
-    }
-    if (muscleGroup && VALID_MUSCLE_GROUPS.includes(muscleGroup as any)) {
-      query = query.eq('muscle_group', muscleGroup);
-    }
+      if (from && until) {
+        query = query.gte('logged_at', from.toISOString()).lt('logged_at', until.toISOString());
+      } else if (week && year) {
+        query = query.eq('week_number', parseInt(week)).eq('year', parseInt(year));
+      }
+      if (exercise) {
+        query = query.ilike('exercise_name', `%${exercise}%`);
+      }
+      if (muscleGroup && VALID_MUSCLE_GROUPS.includes(muscleGroup as any)) {
+        query = query.eq('muscle_group', muscleGroup);
+      }
 
-    let { data: logs, error } = await query;
+      return query;
+    };
+    let { data: logs, error } = await loadWeek();
 
     if (error) {
       // Table might not exist yet — attempt auto-migration
@@ -227,18 +239,13 @@ export async function GET(request: NextRequest) {
         const migrated = await ensureTableExists();
         if (migrated) {
           // Retry the query after migration
-          const retry = await sb
-            .from('weight_progress_logs')
-            .select('*')
-            .eq('user_id', user.id)
-            .order('logged_at', { ascending: false })
-            .range(offset, offset + limit - 1);
+          const retry = await loadWeek();
           logs = retry.data;
           error = retry.error;
         }
       }
       if (error) {
-        return NextResponse.json({ logs: [], stats: null, prs: [] });
+        return NextResponse.json({ error: 'Progress unavailable' }, { status: 503 });
       }
     }
 
@@ -273,7 +280,7 @@ export async function GET(request: NextRequest) {
  */
 export async function POST(request: NextRequest) {
   try {
-    const { user } = await getSupabaseUser();
+    const { user, supabase } = await getSupabaseUser();
     if (!user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
@@ -282,7 +289,6 @@ export async function POST(request: NextRequest) {
     }
 
     const body = await request.json();
-    const { supabase } = await getSupabaseUser();
     const sb = supabase as any;
 
     // Validate required fields
@@ -416,7 +422,7 @@ export async function POST(request: NextRequest) {
  */
 export async function DELETE(request: NextRequest) {
   try {
-    const { user } = await getSupabaseUser();
+    const { user, supabase } = await getSupabaseUser();
     if (!user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
@@ -427,7 +433,6 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: 'Missing log id' }, { status: 400 });
     }
 
-    const { supabase } = await getSupabaseUser();
     const sb = supabase as any;
 
     const { error } = await sb
