@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
+import React, { useState, useEffect, useMemo } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   TrendingUp,
@@ -32,7 +32,8 @@ import {
   type PrimaryGoal,
   type UserSignals
 } from "@/lib/human-state-engine";
-import { onProfileEvent } from "@/lib/profile-events";
+import { chartDate, localDay } from "@/lib/analytics-window";
+import { useSupabaseAuth } from "@/lib/supabase/auth-context";
 
 // ═══════════════════════════════════════════════════════════════
 // DRILL-DOWN MODAL FOR CHART POINTS
@@ -80,6 +81,7 @@ function DrillDownModal({
       case 'bodyFat': return '%';
       case 'leanMass': return 'kg';
       case 'calories': return 'kcal';
+      case 'training': return 'min';
       default: return '';
     }
   };
@@ -348,30 +350,36 @@ function generateHumanStateInsight(
 // Uses shared offline-storage analytics cache (single IndexedDB instance)
 // ═══════════════════════════════════════════════════════════════
 
-async function getCachedAnalytics(metric: string, range: string): Promise<AnalyticsData | null> {
+async function getCachedAnalytics(owner: string, range: string): Promise<AnalyticsData | null> {
   try {
     const { getCachedAnalytics: getShared } = await import('@/lib/offline-storage');
-    return getShared<AnalyticsData>(`analytics-page-${metric}-${range}`);
+    return getShared<AnalyticsData>(`analytics-v2-${owner}-${range}`);
   } catch {
     return null;
   }
 }
 
-async function setCachedAnalytics(metric: string, range: string, data: AnalyticsData): Promise<void> {
+async function setCachedAnalytics(owner: string, range: string, data: AnalyticsData): Promise<void> {
   try {
     const { cacheAnalytics } = await import('@/lib/offline-storage');
-    await cacheAnalytics(`analytics-page-${metric}-${range}`, data);
+    await cacheAnalytics(`analytics-v2-${owner}-${range}`, data);
   } catch {
     // Silently fail — cache is best-effort
   }
 }
 
 export function AnalyticsPage() {
+  const { user, isAuthenticated } = useSupabaseAuth();
+  if (!isAuthenticated || !user?.id) return null;
+  return <AccountAnalytics key={user.id} owner={user.id} />;
+}
+
+function AccountAnalytics({ owner }: { owner: string }) {
   const { t } = useLocale();
   const [metricMode, setMetricMode] = useState<MetricMode>('weight');
   const [timeRange, setTimeRange] = useState<TimeRange>('30d');
   const [selectedPoint, setSelectedPoint] = useState<number | null>(null);
-  const [isOffline, setIsOffline] = useState(false);
+
   // humanStateInsight: populated asynchronously by the Iron Coach / signal engine.
   // Defaults to null for new users or when no AI insight is available yet.
    
@@ -387,58 +395,33 @@ export function AnalyticsPage() {
   // Analytics data from global context (auto-refreshed via realtime + profile events)
   const { isOnline, analyticsData, analyticsLoading, refetchAnalytics } = useApp();
   
-  // Re-fetch analytics when time range changes
   useEffect(() => {
-    refetchAnalytics(timeRange).catch(() => {});
-  }, [timeRange, refetchAnalytics]);
-  
-  // Respect user's reduced motion preference
+    // Let the provider finish binding the session before the initial fetch.
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) void refetchAnalytics(timeRange);
+    });
+    return () => { cancelled = true; };
+  }, [timeRange, refetchAnalytics, isOnline]);
+
   const prefersReducedMotion = useSystemReducedMotion();
-  
-  // Fetch analytics from global context (already derived from unified data service)
-  const fetchedData = analyticsData;
-  const isLoading = analyticsLoading;
-  
-  // Offline cache state — only used when context data is unavailable
+  const fetchedData = analyticsData?.ownerId === owner && analyticsData.range === timeRange
+    ? analyticsData : null;
   const [cachedData, setCachedData] = useState<AnalyticsData | null>(null);
-
-  // Use context data directly when available (eliminates double render from context→useEffect→local state)
-  const data = fetchedData ?? cachedData;
-
-  // Derive offline status from data source
-  const derivedIsOffline = !isOnline && !fetchedData && !!cachedData;
-
-  // Load from offline cache only when context data is unavailable
-  // Uses a ref for cachedData to avoid synchronous setState in effect body
-  const cachedDataRef = useRef<AnalyticsData | null>(null);
+  const data = fetchedData ?? (cachedData?.range === timeRange && cachedData.ownerId === owner ? cachedData : null);
+  const isLoading = analyticsLoading && !data;
 
   useEffect(() => {
     if (fetchedData) {
-      // Context data available — cache it in the background
-      setCachedAnalytics(metricMode, timeRange, fetchedData);
-      // Clear stale cached data asynchronously to avoid synchronous setState in effect
-      if (cachedDataRef.current) {
-        const staleData = cachedDataRef.current;
-        cachedDataRef.current = null;
-        // Schedule state update outside the synchronous effect body
-        queueMicrotask(() => {
-          setCachedData(null);
-          setIsOffline(false);
-        });
-      }
+      if (isOnline) void setCachedAnalytics(owner, timeRange, fetchedData);
       return;
     }
-    // No context data — try loading from offline cache
     let cancelled = false;
-    getCachedAnalytics(metricMode, timeRange).then((cached) => {
-      if (!cancelled && cached && !fetchedData) {
-        cachedDataRef.current = cached;
-        setCachedData(cached);
-        setIsOffline(true);
-      }
+    getCachedAnalytics(owner, timeRange).then(cached => {
+      if (!cancelled) setCachedData(cached);
     });
     return () => { cancelled = true; };
-  }, [fetchedData, metricMode, timeRange]);
+  }, [owner, timeRange, fetchedData, isOnline]);
 
   // Default data structure for loading/empty states
   const defaultData: AnalyticsData = {
@@ -508,7 +491,6 @@ export function AnalyticsPage() {
       case 'calories':
         return analytics.caloriesGraphData || [];
       case 'training':
-      case 'recovery':
         return analytics.trainingGraphData || [];
       case 'bodyFat':
         return analytics.bodyFatGraphData || [];
@@ -562,7 +544,7 @@ export function AnalyticsPage() {
   // Dynamic insight
   const insight = useMemo(() => {
     if (isLoading) return t('analytics.loading');
-    if (!data) return t('analytics.startTracking');
+    if (!data || !activeGraphData.length) return t('analytics.startTracking');
     
     switch (metricMode) {
       case 'weight':
@@ -588,7 +570,7 @@ export function AnalyticsPage() {
       default:
         return t('analytics.insight.default');
     }
-  }, [metricMode, trend, analytics, isLoading, data, t]);
+  }, [activeGraphData.length, metricMode, trend, analytics, isLoading, data, t]);
   
   // Metric explanation for users
   const metricExplanation = useMemo(() => {
@@ -613,7 +595,7 @@ export function AnalyticsPage() {
   // Headline
   const headline = useMemo(() => {
     if (isLoading) return t('analytics.loading');
-    if (!data) return t('analytics.welcome');
+    if (!data || !activeGraphData.length) return t('analytics.welcome');
     
     switch (metricMode) {
       case 'weight':
@@ -637,7 +619,7 @@ export function AnalyticsPage() {
       default:
         return t('analytics.performanceIntelligence');
     }
-  }, [metricMode, trend, isLoading, data, t]);
+  }, [activeGraphData.length, metricMode, trend, isLoading, data, t]);
 
   return (
     <div className="space-y-6 gymbro-page-subtle">
@@ -654,7 +636,7 @@ export function AnalyticsPage() {
       {/* ═══ METRIC MODE SELECTOR ═══ */}
       <MemoizedMetricModeSelector
         activeMode={metricMode}
-        onModeChange={setMetricMode}
+        onModeChange={mode => { setSelectedPoint(null); setMetricMode(mode); }}
       />
       
       {/* ═══ SMOOTHING TOGGLE ═══ */}
@@ -690,22 +672,22 @@ export function AnalyticsPage() {
       
       {/* ═══ CORE INTELLIGENCE GRAPH ═══ */}
       <MemoizedCoreIntelligenceGraph
+        key={metricMode + timeRange}
         data={smoothedGraphData}
         metricMode={metricMode}
         timeRange={timeRange}
-        onTimeRangeChange={setTimeRange}
+        onTimeRangeChange={range => { setSelectedPoint(null); setTimeRange(range); }}
         selectedPoint={selectedPoint}
         onPointSelect={(index) => {
           setSelectedPoint(index);
           if (index !== null && activeGraphData[index]) {
             const point = activeGraphData[index];
             setDrillDownData({
-              date: new Date(point.date),
+              date: chartDate(point.date),
               value: point.value,
               metricMode,
               relatedData: {
-                workouts: analytics.training?.totalWorkouts,
-                calories: analytics.nutrition?.avgCalories,
+                calories: analytics.caloriesGraphData?.find(d => d.date === localDay(point.date))?.value,
               },
             });
             setShowDrillDown(true);
@@ -741,7 +723,7 @@ export function AnalyticsPage() {
       )}
       
       {/* ═══ OFFLINE INDICATOR ═══ */}
-      {(isOffline || derivedIsOffline) && (
+      {(!isOnline || (!fetchedData && !!data)) && (
         <motion.div
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
@@ -902,7 +884,6 @@ const MemoizedMetricModeSelector = React.memo(function MetricModeSelector({
     { id: 'leanMass', label: t('analytics.leanMass'), icon: Dumbbell, shortDesc: t('analytics.muscleMass') },
     { id: 'calories', label: t('analytics.calories'), icon: Flame, shortDesc: t('analytics.dailyIntake') },
     { id: 'training', label: t('analytics.training'), icon: Activity, shortDesc: t('analytics.workoutActivity') },
-    { id: 'recovery', label: t('analytics.recovery'), icon: Moon, shortDesc: t('analytics.restRecovery') },
   ];
   
   return (
@@ -968,7 +949,7 @@ const MemoizedCoreIntelligenceGraph = React.memo(function CoreIntelligenceGraph(
   // Convert data for graph
   const graphData = useMemo(() => {
     return data.map(d => ({
-      date: new Date(d.date),
+      date: chartDate(d.date),
       value: d.value
     }));
   }, [data]);
@@ -986,20 +967,20 @@ const MemoizedCoreIntelligenceGraph = React.memo(function CoreIntelligenceGraph(
     const width = 350;
     const height = 180;
     const points = graphData.map((d, i) => {
-      const x = (i / Math.max(graphData.length - 1, 1)) * width;
-      const y = height - ((d.value - minValue + padding) / (range + padding * 2)) * height;
+      const x = graphData.length === 1 ? width / 2 : 6 + i * (width - 12) / (graphData.length - 1);
+      const y = maxValue === minValue ? height / 2 : height - ((d.value - minValue + padding) / (range + padding * 2)) * height;
       return `${x},${y}`;
     });
     return `M ${points.join(' L ')}`;
-  }, [graphData, minValue, range, padding]);
+  }, [graphData, minValue, maxValue, range, padding]);
   
   // Generate gradient fill path
   const fillD = useMemo(() => {
-    if (!pathD) return '';
+    if (!pathD || graphData.length < 2) return '';
     const width = 350;
     const height = 180;
     return `${pathD} L ${width},${height} L 0,${height} Z`;
-  }, [pathD]);
+  }, [pathD, graphData.length]);
   
   // Get unit for metric
   const getUnit = () => {
@@ -1008,13 +989,39 @@ const MemoizedCoreIntelligenceGraph = React.memo(function CoreIntelligenceGraph(
       case 'bodyFat': return '%';
       case 'leanMass': return 'kg';
       case 'calories': return 'kcal';
+      case 'training': return 'min';
       default: return '';
     }
   };
   
+  const rangeControl = (
+    <div className="flex items-center gap-2">
+      <span id="time-range-label" className="text-xs text-muted-foreground">{t('analytics.range')}</span>
+      <div className="flex bg-muted/50 rounded-xl p-0.5" role="group" aria-labelledby="time-range-label">
+        {(['7d', '30d', '90d'] as TimeRange[]).map((r) => (
+          <button
+            key={r}
+            onClick={() => onTimeRangeChange(r)}
+            aria-pressed={timeRange === r}
+            aria-label={`View ${r === '7d' ? '7 days' : r === '30d' ? '30 days' : '90 days'} of data${timeRange === r ? ' (currently selected)' : ''}`}
+            className={cn(
+              "px-3 py-1.5 text-xs font-medium rounded-lg transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500",
+              timeRange === r
+                ? "bg-background text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground"
+            )}
+          >
+            {r}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+
   if (isLoading) {
     return (
       <div className="px-5">
+        {rangeControl}
         <div className="rounded-3xl bg-card/60 backdrop-blur-xl border border-border/30 p-5">
           <div className="h-48 flex items-center justify-center">
             <motion.div
@@ -1034,6 +1041,7 @@ const MemoizedCoreIntelligenceGraph = React.memo(function CoreIntelligenceGraph(
     return (
       <div className="px-5">
         <div className="rounded-3xl bg-card/60 backdrop-blur-xl border border-border/30 p-5">
+          {rangeControl}
           <div className="h-48 flex flex-col items-center justify-center gap-3">
             <Activity className="w-12 h-12 text-muted-foreground/30" />
             <div className="text-center">
@@ -1062,31 +1070,11 @@ const MemoizedCoreIntelligenceGraph = React.memo(function CoreIntelligenceGraph(
         <div className="relative p-5">
           {/* Time Range Selector */}
           <div className="flex items-center justify-between mb-4">
-            <div className="flex items-center gap-2">
-              <span id="time-range-label" className="text-xs text-muted-foreground">{t('analytics.range')}</span>
-              <div className="flex bg-muted/50 rounded-xl p-0.5" role="group" aria-labelledby="time-range-label">
-                {(['7d', '30d', '90d'] as TimeRange[]).map((r) => (
-                  <button
-                    key={r}
-                    onClick={() => onTimeRangeChange(r)}
-                    aria-pressed={timeRange === r}
-                    aria-label={`View ${r === '7d' ? '7 days' : r === '30d' ? '30 days' : '90 days'} of data${timeRange === r ? ' (currently selected)' : ''}`}
-                    className={cn(
-                      "px-3 py-1.5 text-xs font-medium rounded-lg transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500",
-                      timeRange === r
-                        ? "bg-background text-foreground shadow-sm"
-                        : "text-muted-foreground hover:text-foreground"
-                    )}
-                  >
-                    {r}
-                  </button>
-                ))}
-              </div>
-            </div>
-            
+            {rangeControl}
             {/* Trend Badge */}
             <div className={cn(
               "flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium",
+              graphData.length < 2 && "hidden",
               trend === 'up' && "bg-emerald-500/10 text-emerald-600",
               trend === 'down' && "bg-amber-500/10 text-amber-600",
               trend === 'stable' && "bg-slate-500/10 text-slate-600"
@@ -1155,8 +1143,8 @@ const MemoizedCoreIntelligenceGraph = React.memo(function CoreIntelligenceGraph(
               
               {/* Interactive points */}
               {graphData.map((d, i) => {
-                const x = (i / Math.max(graphData.length - 1, 1)) * 350;
-                const y = 180 - ((d.value - minValue + padding) / (range + padding * 2)) * 180;
+                const x = graphData.length === 1 ? 175 : 6 + i * 338 / (graphData.length - 1);
+                const y = maxValue === minValue ? 90 : 180 - ((d.value - minValue + padding) / (range + padding * 2)) * 180;
                 return (
                   <motion.circle
                     key={i}
@@ -1561,7 +1549,7 @@ const MemoizedTrainingIntelligenceSection = React.memo(function TrainingIntellig
             </p>
           </div>
           
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-3">
             {/* Training Volume */}
             <div className="p-4 rounded-2xl bg-card/60 backdrop-blur-sm border border-border/30">
               <div className="flex items-center gap-2 mb-2">
@@ -1571,125 +1559,11 @@ const MemoizedTrainingIntelligenceSection = React.memo(function TrainingIntellig
               <p className="text-2xl font-semibold">{data.totalVolume.toLocaleString()}<span className="text-sm text-muted-foreground ml-1">{t('analytics.units')}</span></p>
               <p className="text-[10px] text-muted-foreground mt-1">{t('analytics.totalWorkload')}</p>
             </div>
-            
-            {/* Recovery Score */}
-            <div className="p-4 rounded-2xl bg-card/60 backdrop-blur-sm border border-border/30">
-              <div className="flex items-center gap-2 mb-2">
-                <Heart className="w-4 h-4 text-rose-500" />
-                <span className="text-xs text-muted-foreground">{t('analytics.recoveryScore')}</span>
-              </div>
-              <p className="text-2xl font-semibold">{data.recoveryScore}<span className="text-sm text-muted-foreground ml-1">%</span></p>
-              <p className="text-[10px] text-muted-foreground mt-1">{t('analytics.howWellRecover')}</p>
-            </div>
           </div>
         </>
       )}
-      
-      {/* Overtraining Radar */}
-      <motion.div
-        initial={{ opacity: 0 }}
-        animate={{ opacity: 1 }}
-        transition={{ delay: 0.6 }}
-        className="mt-3 p-4 rounded-2xl bg-card/60 backdrop-blur-sm border border-border/30"
-      >
-        <div className="flex items-center justify-between mb-3">
-          <span className="text-sm font-medium">{t('analytics.overtrainingRadar')}</span>
-          <span className="text-xs text-emerald-500">{t('analytics.balanced')}</span>
-        </div>
-        
-        <div className="relative h-32 flex items-center justify-center">
-          <svg width="120" height="120" viewBox="0 0 120 120">
-            {/* Background circles */}
-            {[0.3, 0.5, 0.7, 0.9].map((r) => (
-              <circle
-                key={r}
-                cx="60"
-                cy="60"
-                r={50 * r}
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="0.5"
-                className="text-muted/20"
-              />
-            ))}
-            
-            {/* Axis lines */}
-            {[0, 72, 144, 216, 288].map((angle) => (
-              <line
-                key={angle}
-                x1="60"
-                y1="60"
-                x2={60 + 45 * Math.cos((angle - 90) * Math.PI / 180)}
-                y2={60 + 45 * Math.sin((angle - 90) * Math.PI / 180)}
-                stroke="currentColor"
-                strokeWidth="0.5"
-                className="text-muted/20"
-              />
-            ))}
-            
-            {/* Distorted radar shape */}
-            <motion.polygon
-              points={generateRadarPoints({
-                volume: data.volumeScore / 100,
-                recovery: data.recoveryScoreRadar / 100,
-                sleep: data.sleepScore / 100,
-                calories: data.calorieScore / 100,
-                stress: data.stressScore / 100,
-              })}
-              fill="rgba(16, 185, 129, 0.2)"
-              stroke="rgb(16, 185, 129)"
-              strokeWidth="2"
-              initial={{ opacity: 0, scale: 0.8 }}
-              animate={{ opacity: 1, scale: 1 }}
-              transition={{ duration: 0.8 }}
-            />
-            
-            {/* Center dot */}
-            <circle cx="60" cy="60" r="3" fill="rgb(16, 185, 129)" />
-          </svg>
-          
-          {/* Labels */}
-          <div className="absolute top-0 left-1/2 -translate-x-1/2 -translate-y-2 text-[10px] text-muted-foreground">{t('analytics.radarVolume')}</div>
-          <div className="absolute top-1/4 right-0 translate-x-2 text-[10px] text-muted-foreground">{t('analytics.radarRecovery')}</div>
-          <div className="absolute bottom-1/4 right-0 translate-x-2 text-[10px] text-muted-foreground">{t('analytics.radarSleep')}</div>
-          <div className="absolute bottom-1/4 left-0 -translate-x-2 text-[10px] text-muted-foreground">{t('analytics.radarCalories')}</div>
-          <div className="absolute top-1/4 left-0 -translate-x-2 text-[10px] text-muted-foreground">{t('analytics.radarStress')}</div>
-        </div>
-      </motion.div>
     </motion.div>
   );
 });
-
-// ═══════════════════════════════════════════════════════════════
-// UTILITY FUNCTIONS
-// ═══════════════════════════════════════════════════════════════
-
-function generateRadarPoints(scores: {
-  volume: number;
-  recovery: number;
-  sleep: number;
-  calories: number;
-  stress: number;
-}): string {
-  const points: string[] = [];
-  const baseRadius = 35;
-  const values = [
-    Math.max(0.3, scores.volume),
-    Math.max(0.3, scores.recovery),
-    Math.max(0.3, scores.sleep),
-    Math.max(0.3, scores.calories),
-    Math.max(0.3, scores.stress),
-  ];
-  
-  values.forEach((v, i) => {
-    const angle = (i * 72 - 90) * Math.PI / 180;
-    const r = baseRadius * v;
-    const x = 60 + r * Math.cos(angle);
-    const y = 60 + r * Math.sin(angle);
-    points.push(`${x},${y}`);
-  });
-  
-  return points.join(' ');
-}
 
 export default AnalyticsPage;

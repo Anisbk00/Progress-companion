@@ -1,5 +1,6 @@
 "use client";
 
+import { dailyTotals, localDay, measurementSeries, windowStart, type AnalyticsRange } from '@/lib/analytics-window';
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { useSupabaseAuth } from '@/lib/supabase/auth-context';
 import { unifiedDataService } from '@/lib/unified-data-service';
@@ -191,17 +192,21 @@ export function FitnessProvider({ children }: { children: React.ReactNode }) {
   const [analyticsError, setAnalyticsError] = useState<string | null>(null);
 
   // Refs
+  const selectedRange = useRef<AnalyticsRange>('30d');
   const userIdRef = useRef<string | null>(null);
   useEffect(() => {
+    selectedRange.current = '30d';
+    setAnalyticsData(null);
     if (isAuthenticated && authUser?.id) {
       userIdRef.current = authUser.id;
     } else {
       userIdRef.current = null;
     }
+    return () => analyticsAbortRef.current?.abort();
   }, [isAuthenticated, authUser?.id]);
 
   const isMounted = useRef(true);
-  useEffect(() => { return () => { isMounted.current = false; }; }, []);
+  useEffect(() => { isMounted.current = true; return () => { isMounted.current = false; }; }, []);
 
   const analyticsAbortRef = useRef<AbortController | null>(null);
   const addWorkoutPendingRef = useRef(false);
@@ -326,7 +331,10 @@ export function FitnessProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
-    if (!shouldFetchAnalytics()) return;
+    const ownerId = userIdRef.current;
+    if (!timeRange && analyticsAbortRef.current && !analyticsAbortRef.current.signal.aborted && !shouldFetchAnalytics()) return;
+    if (timeRange) selectedRange.current = timeRange;
+    const range = selectedRange.current;
 
     if (analyticsAbortRef.current) {
       analyticsAbortRef.current.abort();
@@ -338,11 +346,10 @@ export function FitnessProvider({ children }: { children: React.ReactNode }) {
       setAnalyticsLoading(true);
       setAnalyticsError(null);
 
-      const endDate = new Date().toISOString();
-      const startDateDate = new Date();
-      const days = timeRange === '7d' ? 7 : timeRange === '90d' ? 90 : 30;
-      startDateDate.setDate(startDateDate.getDate() - days);
-      const startDate = startDateDate.toISOString();
+      const end = new Date();
+      const endDate = end.toISOString();
+      const start = windowStart(end, range);
+      const startDate = start.toISOString();
 
       const evolutionStartDate = new Date();
       evolutionStartDate.setMonth(evolutionStartDate.getMonth() - 12);
@@ -409,11 +416,10 @@ export function FitnessProvider({ children }: { children: React.ReactNode }) {
 
         // Weight trends
         // Filter out unrealistic weight values from graph data
-        const graphData = weightMeasurements
-          .filter(m => m.value >= VALID_WEIGHT_MIN && m.value <= VALID_WEIGHT_MAX)
-          .map(m => ({ date: m.captured_at, value: m.value })).reverse();
-        const bodyFatGraphData = bodyFatMetrics.map(m => ({ date: m.captured_at, value: m.value })).reverse();
-        const leanMassGraphData = leanMassMetrics.map(m => ({ date: m.captured_at, value: m.value })).reverse();
+        const graphData = measurementSeries(weightMeasurements.filter(m =>
+          m.value >= VALID_WEIGHT_MIN && m.value <= VALID_WEIGHT_MAX), start, end);
+        const bodyFatGraphData = measurementSeries(bodyFatMetrics, start, end);
+        const leanMassGraphData = measurementSeries(leanMassMetrics, start, end);
 
         const currentWeight = (weightMeasurements[0]?.value >= VALID_WEIGHT_MIN && weightMeasurements[0]?.value <= VALID_WEIGHT_MAX)
           ? weightMeasurements[0].value : null;
@@ -439,7 +445,7 @@ export function FitnessProvider({ children }: { children: React.ReactNode }) {
           totalFiber += (log.fiber || 0);
           totalSugar += (log.sugar || 0);
           totalSodium += (log.sodium || 0);
-          if (log.logged_at) uniqueDays.add(log.logged_at.split('T')[0]);
+          if (log.logged_at) uniqueDays.add(localDay(log.logged_at));
         });
 
         const nutritionDays = Math.max(1, uniqueDays.size);
@@ -451,26 +457,18 @@ export function FitnessProvider({ children }: { children: React.ReactNode }) {
         const avgSugar = Math.round(totalSugar / nutritionDays);
         const avgSodium = Math.round(totalSodium / nutritionDays);
 
-        const caloriesByDate: Record<string, number> = {};
-        foodLogs.forEach((log) => {
-          if (log.logged_at) {
-            const date = log.logged_at.split('T')[0];
-            caloriesByDate[date] = (caloriesByDate[date] || 0) + (log.calories || 0);
-          }
-        });
-        const caloriesGraphData = Object.entries(caloriesByDate)
-          .map(([date, value]) => ({ date, value }))
-          .sort((a, b) => a.date.localeCompare(b.date));
+        const caloriesGraphData = dailyTotals(foodLogs.map(log => ({
+          date: log.logged_at, value: log.calories
+        })));
 
         // Training analysis
         const totalWorkouts = workoutsList.length;
         const totalDuration = workoutsList.reduce((sum, w) => sum + (w.duration_minutes || 0), 0);
         const totalVolume = workoutsList.reduce((sum, w) => sum + ((w as any).training_load || ((w as any).duration_minutes * 5) || 0), 0);
 
-        const trainingGraphData = workoutsList.map((w) => ({
-          date: w.started_at?.split('T')[0] || w.created_at?.split('T')[0] || '',
-          value: w.duration_minutes || w.training_load || 0
-        })).filter((d) => d.date).sort((a, b) => a.date.localeCompare(b.date));
+        const trainingGraphData = dailyTotals(workoutsList.map(w => ({
+          date: w.started_at || w.created_at, value: w.duration_minutes
+        })));
 
         // Read targets from nutrition context via registry — use user's actual targets
         const userTargets = contextRegistry.getCurrentTargets?.();
@@ -573,6 +571,7 @@ export function FitnessProvider({ children }: { children: React.ReactNode }) {
         }
 
         setAnalyticsData({
+          ownerId, range,
           graphData: graphData as any,
           bodyFatGraphData: bodyFatGraphData as any,
           leanMassGraphData: leanMassGraphData as any,
@@ -622,11 +621,11 @@ export function FitnessProvider({ children }: { children: React.ReactNode }) {
         });
       }
     } catch (err) {
-      if (isMounted.current) {
+      if (isMounted.current && !currentAbort.signal.aborted) {
         setAnalyticsError(err instanceof Error ? err.message : 'Unknown error');
       }
     } finally {
-      if (isMounted.current) setAnalyticsLoading(false);
+      if (isMounted.current && !currentAbort.signal.aborted) setAnalyticsLoading(false);
     }
   }, []);
 
@@ -840,7 +839,7 @@ export function FitnessProvider({ children }: { children: React.ReactNode }) {
       if (!isMounted.current) return;
       setMeasurementsLoading(() => false);
       setWorkoutsLoading(() => false);
-      setAnalyticsLoading(() => false);
+      if (!analyticsAbortRef.current) setAnalyticsLoading(false);
     }, LOADING_TIMEOUT_MS);
     return () => clearTimeout(timer);
   }, []);

@@ -27,7 +27,7 @@ export { useUserContext as useUserProfile } from './user-context';
 export { useNutritionContext as useNutrition } from './nutrition-context';
 export { useFitnessContext as useFitness } from './fitness-context';
 export { useWellnessContext as useWellness } from './wellness-context';
-import { contextRegistry, shouldSkipDuplicateFetch, markActionTaken, shouldFetchAnalytics, incrementDataVersion } from './context-registry';
+import { contextRegistry, shouldSkipDuplicateFetch, markActionTaken, incrementDataVersion } from './context-registry';
 
 // ═══════════════════════════════════════════════════════════════
 // Types (preserved for backward compatibility — all consumers import these)
@@ -184,6 +184,8 @@ export interface StepsData {
 }
 
 export interface AnalyticsData {
+  ownerId?: string;
+  range?: '7d' | '30d' | '90d';
   graphData: Array<{ date: string; value: number }>;
   bodyFatGraphData?: Array<{ date: string; value: number }>;
   leanMassGraphData?: Array<{ date: string; value: number }>;
@@ -605,26 +607,26 @@ function AppContextInner({ children }: { children: React.ReactNode }) {
         case 'nutrition_updated':
           contextRegistry.fetchNutrition?.(false);
           contextRegistry.fetchFoodLog?.(false);
-          if (shouldFetchAnalytics()) contextRegistry.fetchAnalytics?.();
+          contextRegistry.fetchAnalytics?.();
           incrementDataVersion();
           break;
         case 'weight_updated':
         case 'measurement_added':
           contextRegistry.fetchMeasurements?.(false);
-          if (shouldFetchAnalytics()) contextRegistry.fetchAnalytics?.();
+          contextRegistry.fetchAnalytics?.();
           incrementDataVersion();
           break;
         case 'workout_logged':
         case 'workout_updated':
         case 'workout_deleted':
           contextRegistry.fetchWorkouts?.(false);
-          if (shouldFetchAnalytics()) contextRegistry.fetchAnalytics?.();
+          contextRegistry.fetchAnalytics?.();
           incrementDataVersion();
           break;
         case 'goal_changed':
           contextRegistry.fetchTargets?.();
           contextRegistry.fetchNutrition?.(false);
-          if (shouldFetchAnalytics()) contextRegistry.fetchAnalytics?.();
+          contextRegistry.fetchAnalytics?.();
           incrementDataVersion();
           break;
         case 'profile_updated':
@@ -659,7 +661,7 @@ function AppContextInner({ children }: { children: React.ReactNode }) {
       case 'food_logs':
         contextRegistry.fetchNutrition?.(false);
         contextRegistry.fetchFoodLog?.(false);
-        if (shouldFetchAnalytics()) contextRegistry.fetchAnalytics?.();
+        contextRegistry.fetchAnalytics?.();
         break;
       case 'supplement_logs':
         contextRegistry.fetchSupplementLogs?.(false);
@@ -667,7 +669,7 @@ function AppContextInner({ children }: { children: React.ReactNode }) {
         break;
       case 'workouts':
         contextRegistry.fetchWorkouts?.(false);
-        if (shouldFetchAnalytics()) contextRegistry.fetchAnalytics?.();
+        contextRegistry.fetchAnalytics?.();
         break;
       case 'body_metrics':
         contextRegistry.fetchMeasurements?.(false);
