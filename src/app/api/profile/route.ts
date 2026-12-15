@@ -1,3 +1,4 @@
+import { weightKg as toKg } from '@/lib/profile-values'
 /**
  * Profile API Route — Supabase-native with Optimistic Locking
  *
@@ -277,7 +278,7 @@ export async function GET(request: NextRequest) {
         caloriesTarget = goalCalTarget
       } else {
         // Calculate personalized target from profile data
-        const weightKg = Number((latestWeight as any)?.value ?? NaN)
+        const weightKg = toKg(Number(finalLatestWeight?.value ?? NaN), finalLatestWeight?.unit ?? 'kg')
         if (Number.isFinite(weightKg) && weightKg > 0) {
           try {
             const calcTargets = calculatePersonalizedTargets({
@@ -685,7 +686,7 @@ export async function PUT(request: NextRequest) {
       bodyMetricData.source = 'manual'
     }
 
-    const settingsData: Record<string, unknown> = {}
+    const settingsData: { map_storage?: Record<string, number | null> } = {}
     if (customCalorieTarget !== undefined || customProteinTarget !== undefined || customCarbsTarget !== undefined || customFatTarget !== undefined) {
       const parsedCustomCalories = customCalorieTarget === null || customCalorieTarget === ''
         ? null
@@ -834,12 +835,12 @@ export async function PUT(request: NextRequest) {
           { data: latestSettings },
         ] = await Promise.all([
           supabase.from('user_profiles').select('*').eq('user_id', user.id).maybeSingle(),
-          supabase.from('body_metrics').select('value').eq('user_id', user.id).eq('metric_type', 'weight').order('captured_at', { ascending: false }).limit(1).maybeSingle(),
+          supabase.from('body_metrics').select('value, unit').eq('user_id', user.id).eq('metric_type', 'weight').order('captured_at', { ascending: false }).limit(1).maybeSingle(),
           supabase.from('goals').select('*').eq('user_id', user.id).eq('status', 'active').maybeSingle(),
           (supabase.from('user_settings') as any).select('map_storage').eq('user_id', user.id).maybeSingle(),
         ])
 
-        const currentWeight = Number(latestWeight?.value ?? NaN)
+        const currentWeight = toKg(Number(latestWeight?.value ?? NaN), latestWeight?.unit ?? 'kg')
         if (Number.isFinite(currentWeight) && currentWeight > 0 && freshUserProfile) {
           const storedCustomCalories = Number((latestSettings?.map_storage as any)?.custom_calorie_target ?? NaN)
           const customCaloriesFromRequest = customCalorieTarget === undefined

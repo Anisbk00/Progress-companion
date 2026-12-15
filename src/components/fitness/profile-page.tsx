@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { displayWeight, weightKg as toKg, profileDate, profileFields } from "@/lib/profile-values";
 import { useState, useCallback, useEffect, useRef, useMemo } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
@@ -280,39 +281,21 @@ const DEFAULT_GOAL = {
 // Profile Data Hook
 // ============================================
 
-let cachedProfileData: ProfileData | null = null;
-let isFetching = false; // Prevent concurrent fetches
-let fetchSequence = 0; // Monotonically increasing counter to discard stale fetches
-
-function useProfileData() {
-  const [data, setData] = useState<ProfileData | null>(cachedProfileData);
-  // Show loading skeleton until we have real data from /api/profile
-  const [isLoading, setIsLoading] = useState(!cachedProfileData);
+function useProfileData(owner: string) {
+  const sequence = useRef(0);
+  const [data, setData] = useState<ProfileData | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const isMounted = useRef(true);
   const { t } = useLocale();
-
-  const fetchData = useCallback(async (forceRefresh = false, silent = false) => {
-    // Prevent concurrent fetches (except force-refresh)
-    if (isFetching && !forceRefresh) return;
-    
-    // Capture sequence at fetch start — only update state if this is still the latest
-    const mySequence = ++fetchSequence;
-    
+  const fetchData = useCallback(async () => {
+    if (!isMounted.current) return;
+    const mySequence = ++sequence.current;
     try {
-      isFetching = true;
-      if (forceRefresh && !silent) {
-        cachedProfileData = null;
-      }
-      // Don't show loading skeleton — AppContext data provides instant render.
-      // The /api/profile fetch enriches the data in the background.
-      
-      // Fetch profile data from API — bypass browser cache on force-refresh
-      // to prevent stale data (e.g. deleted photos reappearing)
-      const response = await apiFetch('/api/profile', forceRefresh ? { cache: 'no-store' } : undefined);
+      const response = await apiFetch('/api/profile', { cache: 'no-store' });
       if (!response.ok) throw new Error(t('profile.errors.fetchFailed'));
       const result = await response.json();
-      
+      if (result.user?.id !== owner) throw new Error(t('profile.errors.fetchFailed'));
       // Get latest weight for stats
       const latestWeight = result.latestWeight;
       const activeGoal = Array.isArray(result.goals) && result.goals.length > 0 ? result.goals[0] : null;
@@ -330,7 +313,7 @@ function useProfileData() {
 
       let calculatedCalories = NaN;
       let calculatedProtein = NaN;
-      const weightKg = Number(latestWeight?.value ?? NaN);
+      const weightKg = toKg(Number(latestWeight?.value ?? NaN), latestWeight?.unit);
       if (Number.isFinite(weightKg) && weightKg > 0) {
         const calcInput = {
           weightKg,
@@ -533,51 +516,31 @@ function useProfileData() {
       };
       
       // Discard stale fetch results — a newer fetch has since started
-      if (mySequence !== fetchSequence) return;
+      if (mySequence !== sequence.current) return;
       
-      cachedProfileData = profileData;
+
       if (isMounted.current) {
         setData(profileData);
         setError(null);
       }
     } catch (err) {
       // Discard stale errors too
-      if (mySequence !== fetchSequence) return;
+      if (mySequence !== sequence.current) return;
       if (isMounted.current) {
         setError(err instanceof Error ? err.message : t('common.unknownError'));
       }
     } finally {
-      // Only reset isFetching if this is still the latest fetch
-      if (mySequence === fetchSequence) {
-        isFetching = false;
-      }
-      if (isMounted.current) {
-        setIsLoading(false);
-      }
+      if (isMounted.current && mySequence === sequence.current) setIsLoading(false);
     }
-  }, [t]);
+  }, [t, owner]);
 
   useEffect(() => {
     isMounted.current = true;
-    // Always fetch to verify cache freshness (prevents stale data across user sessions).
-    // If cachedProfileData exists it is used for instant render via useState initializer,
-    // but we always do a background fetch to ensure correctness.
-    fetchData(true);
+    void fetchData();
     return () => {
       isMounted.current = false;
+      sequence.current++;
     };
-  }, [fetchData]);
-
-  // Debounced refetch to prevent rapid calls
-  const refetchDebounced = useCallback(() => {
-    // Don't show loading on refetch - use stale data while refreshing
-    fetchData(true);
-  }, [fetchData]);
-
-  // Silent refetch: updates data in background without showing loading skeleton
-  // Keeps current UI intact while fresh data loads
-  const refetchSilent = useCallback(() => {
-    fetchData(true, true);
   }, [fetchData]);
 
   // Optimistic remove: instantly removes a photo from local state before API confirms
@@ -596,7 +559,7 @@ function useProfileData() {
     });
   }, []);
 
-  return { data, isLoading, error, refetch: refetchDebounced, refetchSilent, removePhotoOptimistic };
+  return { data, isLoading, error, refetch: fetchData, refetchSilent: fetchData, removePhotoOptimistic };
 }
 
 // ============================================
@@ -1078,7 +1041,7 @@ function EvolutionMetricsStrip({
       value: stats.currentWeight?.toFixed(1) || "--", 
       unit: stats.weightUnit, 
       icon: Scale,
-      subtext: stats.goalWeight ? `${t('profile.target')}: ${stats.goalWeight.toFixed(1)} ${stats.weightUnit}` : undefined
+      subtext: stats.goalWeight ? `${t('profile.target')}: ${stats.goalWeight.toFixed(1)} kg` : undefined
     },
     { id: "bodyFat", label: t('analytics.bodyFat'), value: bodyComposition ? (bodyComposition.bodyFatAvg ?? Math.round((bodyComposition.bodyFatMin + bodyComposition.bodyFatMax) / 2)).toString() : "--", unit: "%", icon: Activity },
     { id: "streak", label: t('home.streak.label'), value: `${stats.streak}`, unit: t('home.streak.days'), icon: Flame },
@@ -2745,17 +2708,17 @@ function EditProfileForm({
   const [avatarPreview, setAvatarPreview] = useState<string | null>(profile.avatarUrl ?? null);
   const [isUploadingAvatar, setIsUploadingAvatar] = useState(false);
   const [currentWeight, setCurrentWeight] = useState(stats?.currentWeight?.toString() ?? '');
-  const [weightUnit, setWeightUnit] = useState(stats?.weightUnit ?? 'kg');
+  const [weightUnit, setWeightUnit] = useState(stats?.weightUnit === 'lb' ? 'lbs' : stats?.weightUnit ?? 'kg');
   const [heightCm, setHeightCm] = useState(userProfile?.heightCm?.toString() ?? '');
   const [biologicalSex, setBiologicalSex] = useState(userProfile?.biologicalSex ?? '');
   const [birthDate, setBirthDate] = useState(
-    userProfile?.birthDate ? format(new Date(userProfile.birthDate), 'yyyy-MM-dd') : ''
+    profileDate(userProfile?.birthDate)
   );
   const [activityLevel, setActivityLevel] = useState(userProfile?.activityLevel ?? 'moderate');
   const [primaryGoal, setPrimaryGoal] = useState(userProfile?.primaryGoal ?? 'maintenance');
   const [targetWeightKg, setTargetWeightKg] = useState(userProfile?.targetWeightKg?.toString() ?? '');
   const [customCalorieTarget, setCustomCalorieTarget] = useState(
-    userProfile?.customCalorieTarget ? String(userProfile.customCalorieTarget) : ''
+    String(settings?.customCalorieTarget ?? userProfile?.customCalorieTarget ?? '')
   );
   const [customProteinTarget, setCustomProteinTarget] = useState(
     settings?.customProteinTarget ? String(settings.customProteinTarget) : ''
@@ -2772,10 +2735,10 @@ function EditProfileForm({
   const [isSaving, setIsSaving] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const currentWeightNumber = currentWeight ? Number(currentWeight) : NaN;
-  const isCurrentWeightInvalid = !Number.isFinite(currentWeightNumber) || currentWeightNumber <= 0;
+  const isCurrentWeightInvalid = !Number.isFinite(currentWeightNumber) || toKg(currentWeightNumber, weightUnit) < 20 || toKg(currentWeightNumber, weightUnit) > 500;
 
   const goalTargetValidation = useMemo(() => {
-    const current = currentWeight ? parseFloat(currentWeight) : null;
+    const current = toKg(currentWeightNumber, weightUnit);
     const target = targetWeightKg ? parseFloat(targetWeightKg) : null;
 
     if (!current || !target || !Number.isFinite(current) || !Number.isFinite(target)) {
@@ -2792,14 +2755,14 @@ function EditProfileForm({
     if (primaryGoal === 'fat_loss' && target >= current) {
       return {
         invalid: true,
-        message: `${t('profile.validation.fatLossTargetAbove')} (${current.toFixed(1)}kg). ${t('profile.validation.muscleGainTargetBelow')} (${current.toFixed(1)}kg).`
+        message: `${t('profile.validation.fatLossTargetAbove')} (${current.toFixed(1)}kg).`
       };
     }
 
     if (primaryGoal === 'muscle_gain' && target <= current) {
       return {
         invalid: true,
-        message: `${t('profile.validation.muscleGainTargetBelow')} (${current.toFixed(1)}kg). ${t('profile.validation.fatLossTargetAbove')} (${current.toFixed(1)}kg).`
+        message: `${t('profile.validation.muscleGainTargetBelow')} (${current.toFixed(1)}kg).`
       };
     }
 
@@ -2818,7 +2781,7 @@ function EditProfileForm({
     }
 
     return { invalid: false, message: null as string | null };
-  }, [currentWeight, targetWeightKg, primaryGoal]);
+  }, [currentWeightNumber, weightUnit, targetWeightKg, primaryGoal, t]);
 
   // Handle avatar file selection
   const handleAvatarSelect = async (event: React.ChangeEvent<HTMLInputElement>) => {
@@ -2881,7 +2844,9 @@ function EditProfileForm({
     reader.readAsDataURL(file);
   };
 
+  const saving = useRef(false);
   const handleSave = async () => {
+    if (saving.current || isUploadingAvatar) return;
     if (isCurrentWeightInvalid) {
       toast.error(t('profile.currentWeightRequiredToast'), {
         description: t('profile.currentWeightRequiredDesc'),
@@ -2896,6 +2861,7 @@ function EditProfileForm({
       return;
     }
 
+    saving.current = true;
     setIsSaving(true);
     try {
       await onSave({
@@ -2908,7 +2874,7 @@ function EditProfileForm({
         fitnessLevel: userProfile?.fitnessLevel ?? 'beginner',
         primaryGoal,
         targetWeightKg: targetWeightKg ? parseFloat(targetWeightKg) : null,
-        currentWeight: currentWeightNumber,
+        currentWeight: stats?.currentWeight != null && Math.abs(toKg(currentWeightNumber, weightUnit) - toKg(stats.currentWeight, stats.weightUnit)) < 0.006 ? null : currentWeightNumber,
         weightUnit,
         customCalorieTarget: customCalorieTarget ? parseFloat(customCalorieTarget) : null,
         customProteinTarget: customProteinTarget ? parseFloat(customProteinTarget) : null,
@@ -2916,6 +2882,7 @@ function EditProfileForm({
         customFatTarget: customFatTarget ? parseFloat(customFatTarget) : null,
       });
     } finally {
+      saving.current = false;
       setIsSaving(false);
     }
   };
@@ -3003,7 +2970,12 @@ function EditProfileForm({
             required
             className={cn("h-12 flex-1", isCurrentWeightInvalid && "border-red-500")}
           />
-          <Select value={weightUnit} onValueChange={setWeightUnit}>
+          <Select value={weightUnit} onValueChange={unit => {
+            if (Number.isFinite(currentWeightNumber)) {
+              setCurrentWeight(displayWeight(toKg(currentWeightNumber, weightUnit), unit));
+            }
+            setWeightUnit(unit);
+          }}>
             <SelectTrigger className="h-12 w-20">
               <SelectValue />
             </SelectTrigger>
@@ -3314,7 +3286,7 @@ function EditProfileForm({
         <Button
           onClick={handleSave}
           className="flex-1 h-12 bg-emerald-500 hover:bg-emerald-600"
-          disabled={isSaving || !name.trim() || isCurrentWeightInvalid || goalTargetValidation.invalid}
+          disabled={isSaving || isUploadingAvatar || !name.trim() || isCurrentWeightInvalid || goalTargetValidation.invalid}
         >
           {isSaving ? (
             <Loader2 className="w-4 h-4 mr-2 animate-spin" />
@@ -3399,19 +3371,18 @@ function TrainingStatsSection({
 const MemoizedTrainingStatsSection = React.memo(TrainingStatsSection);
 
 export function ProfilePage({ onOpenSettings }: { onOpenSettings?: () => void }) {
+  const { user, isAuthenticated } = useSupabaseAuth();
+  if (!isAuthenticated || !user?.id) return null;
+  return <AccountProfile key={user.id} owner={user.id} onOpenSettings={onOpenSettings} />;
+}
+
+function AccountProfile({ owner, onOpenSettings }: { owner: string; onOpenSettings?: () => void }) {
   const { signOut } = useSupabaseAuth();
   const { t } = useLocale();
-  const { data: profileData, isLoading, error, refetch, refetchSilent, removePhotoOptimistic } = useProfileData();
+  const { data: profileData, isLoading, error, refetch, refetchSilent, removePhotoOptimistic } = useProfileData(owner);
   
-  // Get AppContext for cross-component data sync + instant render data
-  // refreshAll is CRITICAL - it refreshes ALL data across ALL pages
-  const { 
-    user,
-    userProfile,
-    userSettings,
-    targets,
+  const {
     measurements,
-    latestWeight,
     workoutSummary,
     foodLogEntries,
     hydration,
@@ -3425,92 +3396,8 @@ export function ProfilePage({ onOpenSettings }: { onOpenSettings?: () => void })
     refetchWorkouts,
   } = useApp();
 
-  // ═══════════════════════════════════════════════════════════════
-  // INSTANT RENDER: Build ProfileData from AppContext when /api/profile
-  // hasn't returned yet. This eliminates the loading skeleton entirely.
-  // When profileData arrives, it merges/replaces the fallback data.
-  // ═══════════════════════════════════════════════════════════════
-  const data = useMemo<ProfileData | null>(() => {
-    if (profileData) {
-      return profileData; // Use full data when available
-    }
-
-    // Build fallback from AppContext for instant render.
-    // Shows basic profile info immediately while /api/profile loads in background.
-    // Secondary sections (photos, experiments, milestones) render as empty/loading
-    // and populate once the full profile API response arrives.
-    if (!user) return null; // No AppContext data yet — show skeleton
-
-    return {
-      profile: {
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        avatarUrl: user.avatarUrl ?? undefined,
-        level: user.level || 1,
-        xp: 0,
-        xpToNextLevel: 100,
-        streak: user.streak || 0,
-        consistency: user.consistency || 0,
-        active: true,
-        trajectory: user.trend === 'positive' ? 'improving' : user.trend === 'negative' ? 'declining' : 'stable',
-        joinedAt: new Date().toISOString(),
-        coachingTone: user.coachingTone || 'supportive',
-      },
-      userProfile: userProfile ? {
-        heightCm: userProfile.heightCm,
-        biologicalSex: userProfile.sex ?? null,
-        birthDate: userProfile.birthDate ? new Date(userProfile.birthDate) : null,
-        activityLevel: userProfile.activityLevel || 'moderate',
-        fitnessLevel: userProfile.fitnessLevel || 'beginner',
-        primaryGoal: userProfile.primaryGoal === 'weight_loss' ? 'fat_loss' : userProfile.primaryGoal,
-        targetWeightKg: userProfile.targetWeightKg,
-      } : undefined,
-      stats: {
-        currentWeight: latestWeight?.value ?? null,
-        weightUnit: latestWeight?.unit ?? 'kg',
-        goalWeight: userProfile?.targetWeightKg ?? null,
-        goalType: userProfile?.primaryGoal === 'weight_loss' ? 'fat_loss' : (userProfile?.primaryGoal || 'maintenance'),
-        consistency: user.consistency || 0,
-        streak: user.streak || 0,
-        weightTrend: 'neutral' as const,
-        weightChange: null,
-      },
-      goal: userProfile ? {
-        primaryGoal: userProfile.primaryGoal === 'weight_loss' ? 'fat_loss' : (userProfile.primaryGoal || 'maintenance'),
-        activityLevel: userProfile.activityLevel === 'athlete' ? 'very_active' : (userProfile.activityLevel || 'moderate'),
-        dailyCalorieTarget: targets?.calories ?? 2000,
-        proteinTarget: targets?.protein ?? 150,
-        workoutDaysPerWeek: targets?.workoutDaysPerWeek ?? 3,
-        todayCalories: 0,
-        customCalorieTarget: userSettings?.customCalorieTarget ?? null,
-      } : DEFAULT_GOAL,
-      settings: userSettings ? {
-        customCalorieTarget: userSettings.customCalorieTarget ?? null,
-      } : undefined,
-      // These sections load progressively — empty until /api/profile returns
-      bodyComposition: null,
-      progressPhotos: [],
-      experiments: [],
-      snapshot: {
-        level: user.level || 1,
-        xp: 0,
-        streak: user.streak || 0,
-        nutritionScore: 0,
-        totalPhotos: 0,
-        totalMeals: 0,
-        totalWorkouts: 0,
-        daysTracked: 0,
-      },
-      milestones: [],
-    };
-  }, [profileData, user, userProfile, userSettings, targets, latestWeight]);
-  
-  // Secondary data is still loading when the API hasn't returned yet but we have
-  // AppContext fallback data. Used to show section-level loading indicators instead
-  // of "empty" states for photos, experiments, milestones, etc.
-  const isSecondaryLoading = isLoading && !!data;
-  
+  const data = profileData;
+  const isSecondaryLoading = isLoading;
   // Sheet/Modal states
   const [goalSheetOpen, setGoalSheetOpen] = useState(false);
   const [editProfileOpen, setEditProfileOpen] = useState(false);
@@ -3653,41 +3540,7 @@ export function ProfilePage({ onOpenSettings }: { onOpenSettings?: () => void })
             description: t('profile.basedOnGoalsHabits'),
           });
         }
-        // Fetch experiments directly from /api/experiments (lightweight, no full profile)
-        try {
-          const expResponse = await apiFetch('/api/experiments');
-          if (expResponse.ok) {
-            const expResult = await expResponse.json();
-            const freshExperiments: NonNullable<ProfileData['experiments']> = (expResult.experiments || []).map((e: {
-              id: string; title: string; description?: string; category?: string;
-              duration?: number; expectedOutcome?: string; dailyActions?: string[];
-              whyItWorks?: string; tipsForSuccess?: string[]; status?: string;
-              startDate?: string | null; adherence?: number;
-            }) => ({
-              id: e.id,
-              title: e.title,
-              description: e.description || '',
-              duration: e.duration || 14,
-              adherence: e.adherence || 0,
-              status: (e.status || 'available') as 'available' | 'active' | 'completed',
-              startedAt: e.startDate || undefined,
-              expectedOutcome: e.expectedOutcome || '',
-              category: (e.category || 'habit') as 'nutrition' | 'training' | 'habit',
-              dailyActions: e.dailyActions || [],
-              whyItWorks: e.whyItWorks || '',
-              tipsForSuccess: e.tipsForSuccess || [],
-            }));
-            // Update cachedProfileData and local state directly
-            if (cachedProfileData) {
-              cachedProfileData = { ...cachedProfileData, experiments: freshExperiments };
-            }
-            // Force update data state via setData through refetchSilent
-            refetchSilent();
-          } else {
-          }
-        } catch (refetchErr) {
-          // Non-critical — experiments were still generated and stored in DB
-        }
+        await refetchSilent();
       } else {
         if (!silent) {
           toast.info(t('profile.noNewExperiments'), {
@@ -3884,20 +3737,12 @@ export function ProfilePage({ onOpenSettings }: { onOpenSettings?: () => void })
     } finally {
       setSavingGoal(null);
     }
-  }, [refetch, refreshAll]);
+  }, [refetch, refreshAll, t]);
 
   // Handle profile save
   const handleSaveProfile = useCallback(async (updates: EditableProfileData) => {
     try {
-      // Convert birthDate from Date object to YYYY-MM-DD string format for API validation
-      // The schema expects: z.string().regex(/^\d{4}-\d{2}-\d{2}$/)
-      let birthDateStr: string | undefined = undefined;
-      if (updates.birthDate instanceof Date) {
-        birthDateStr = format(updates.birthDate, 'yyyy-MM-dd');
-      } else if (typeof updates.birthDate === 'string') {
-        birthDateStr = updates.birthDate;
-      }
-      
+
       // Map activityLevel: 'very_active' -> 'athlete' for API compatibility
       // Schema accepts: ['sedentary', 'light', 'moderate', 'active', 'athlete']
       let mappedActivityLevel = updates.activityLevel;
@@ -3920,19 +3765,16 @@ export function ProfilePage({ onOpenSettings }: { onOpenSettings?: () => void })
           // User fields
           name: updates.name,
           // UserProfile fields
-          heightCm: updates.heightCm,
-          biologicalSex: updates.biologicalSex,
-          birthDate: birthDateStr,
+          ...profileFields(updates),
           activityLevel: mappedActivityLevel,
           fitnessLevel: updates.fitnessLevel,
           primaryGoal: mappedPrimaryGoal,
-          targetWeightKg: updates.targetWeightKg,
+
           customCalorieTarget: updates.customCalorieTarget,
           customProteinTarget: updates.customProteinTarget,
           customCarbsTarget: updates.customCarbsTarget,
           customFatTarget: updates.customFatTarget,
-          currentWeight: updates.currentWeight,
-          weightUnit: updates.weightUnit,
+
         }),
       });
       
@@ -3941,18 +3783,8 @@ export function ProfilePage({ onOpenSettings }: { onOpenSettings?: () => void })
           description: t('profile.profileUpdatedDesc'),
         });
         
-        // CRITICAL: Call refreshAll() to update ALL data across ALL pages
-        // This ensures height, weight, goal, birthDate, activityLevel propagate to:
-        // - Home (Body Intelligence, targets, nutrition)
-        // - Foods (macro targets)
-        // - Analytics (profile completion, calculations)
-        // - Workouts (calorie calculations)
-        await refreshAll();
-        
-        // Also refetch profile-specific data
-        await refetch();
-        
         setEditProfileOpen(false);
+        await Promise.allSettled([refreshAll(), refetch()]);
       } else {
         const errorData = await response.json();
         toast.error(t('profile.profileUpdateFailed'), {
@@ -3962,7 +3794,7 @@ export function ProfilePage({ onOpenSettings }: { onOpenSettings?: () => void })
     } catch (error) {
       toast.error(t('profile.profileUpdateFailedRetry'));
     }
-  }, [refetch, refreshAll]);
+  }, [refetch, refreshAll, t]);
 
   // Helper: convert Blob to base64 string (no data: prefix)
   const blobToBase64 = (blob: Blob): Promise<string> =>
@@ -3977,10 +3809,14 @@ export function ProfilePage({ onOpenSettings }: { onOpenSettings?: () => void })
       reader.onerror = reject;
       reader.readAsDataURL(blob);
     });
-
-  // Handle loading and error states
-  // Only show full skeleton when we have NO data at all (neither from AppContext fallback nor API).
-  // When AppContext has user data, the page renders immediately with progressive loading.
+  if (error && !profileData) {
+    return (
+      <div data-testid="profile-error" className="flex flex-col items-center justify-center py-20 px-4">
+        <p className="text-muted-foreground mb-4">{t('profile.failedToLoadProfile')}: {error || t('common.noData')}</p>
+        <Button onClick={refetch}>{t('common.retry')}</Button>
+      </div>
+    );
+  }
   if (!data) {
     return (
       <div data-testid="profile-loading" className="space-y-4 pb-24">
@@ -3990,15 +3826,6 @@ export function ProfilePage({ onOpenSettings }: { onOpenSettings?: () => void })
           <div className="h-32 bg-muted rounded-xl mt-4" />
           <div className="h-48 bg-muted rounded-xl mt-4" />
         </div>
-      </div>
-    );
-  }
-
-  if (error && !profileData) {
-    return (
-      <div data-testid="profile-error" className="flex flex-col items-center justify-center py-20 px-4">
-        <p className="text-muted-foreground mb-4">{t('profile.failedToLoadProfile')}: {error || t('common.noData')}</p>
-        <Button onClick={refetch}>{t('common.retry')}</Button>
       </div>
     );
   }
