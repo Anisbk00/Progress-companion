@@ -514,6 +514,7 @@ interface AppContextType {
   // Initial data load gate — true only after refreshAll() has fully resolved
   // Prevents premature splash dismissal when loading flags are false but data hasn't arrived
   initialDataLoaded: boolean;
+  homeDataReady: boolean;
 
   // User settings
   userSettings: UserSettings | null;
@@ -540,6 +541,7 @@ function AppContextInner({ children }: { children: React.ReactNode }) {
   const wellnessCtx = useWellnessContext();
 
   const initialLoadDone = useRef(false);
+  const [homeDataReady, setHomeDataReady] = useState(false);
   const [initialDataLoaded, setInitialDataLoaded] = useState(false);
 
   // Stable refs for callbacks used in effects/cross-context actions
@@ -557,11 +559,14 @@ function AppContextInner({ children }: { children: React.ReactNode }) {
   const refreshAll = useCallback(async () => {
     if (!userCtx.user?.id) return;
     try {
-      await Promise.allSettled([
+      const home = Promise.allSettled([
         contextRegistry.fetchUser?.(false) ?? Promise.resolve(),
         contextRegistry.fetchTargets?.() ?? Promise.resolve(),
         contextRegistry.fetchNutrition?.(false) ?? Promise.resolve(),
         contextRegistry.fetchFoodLog?.(false) ?? Promise.resolve(),
+      ]).then(() => setHomeDataReady(true));
+      await Promise.allSettled([
+        home,
         contextRegistry.fetchMeasurements?.(false) ?? Promise.resolve(),
         contextRegistry.fetchWorkouts?.(false) ?? Promise.resolve(),
         contextRegistry.fetchHydration?.(false) ?? Promise.resolve(),
@@ -580,6 +585,7 @@ function AppContextInner({ children }: { children: React.ReactNode }) {
       incrementDataVersion();
       setInitialDataLoaded(true);
     } catch (err) {
+      setHomeDataReady(true);
       setInitialDataLoaded(true); // Still mark as loaded to prevent infinite splash
     }
   }, [userCtx.user?.id]);
@@ -755,71 +761,41 @@ function AppContextInner({ children }: { children: React.ReactNode }) {
   }, [isAuthenticated, authLoading, refreshAll, userCtx.user?.id]);
 
   // ═══════════════════════════════════════════════════════════════
-  // Visibility change handler
-  // ═══════════════════════════════════════════════════════════════
-  useEffect(() => {
-    let visibilityTimeout: ReturnType<typeof setTimeout> | null = null;
-    let lastKnownDate = getLocalTodayString();
-    let lastSyncTime = 0;
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible' && isAuthenticated) {
-        if (visibilityTimeout) clearTimeout(visibilityTimeout);
-
-        const currentDate = getLocalTodayString();
-        const dateChanged = currentDate !== lastKnownDate;
-
-        if (dateChanged) {
-          lastKnownDate = currentDate;
-          setSelectedFoodDateRef.current(currentDate);
-        }
-
-        const timeSinceLastSync = Date.now() - lastSyncTime;
-        const shouldRefresh = dateChanged || timeSinceLastSync > 5 * 60 * 1000;
-
-        if (shouldRefresh) {
-          visibilityTimeout = setTimeout(() => {
-            lastSyncTime = Date.now();
-            contextRegistry.refreshAll?.();
-          }, 300);
-        }
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    return () => {
-      if (visibilityTimeout) clearTimeout(visibilityTimeout);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
-  }, [isAuthenticated]); // Uses ref for setSelectedFoodDate
-
-  // ═══════════════════════════════════════════════════════════════
-  // Midnight reset
-  // ═══════════════════════════════════════════════════════════════
+  const lastFoodDate = useRef(nutritionCtx.selectedFoodDate);
+  // The page handles normal focus refreshes. Schedule one local-day rollover
+  // instead of waking every minute and starting a second refresh on every focus.
   useEffect(() => {
     if (!isAuthenticated) return;
-
-    let lastCheckedDate = getLocalTodayString();
-
-    const midnightCheckInterval = setInterval(() => {
-      const currentDate = getLocalTodayString();
-
-      if (currentDate !== lastCheckedDate) {
-        lastCheckedDate = currentDate;
-        setSelectedFoodDateRef.current(currentDate);
-        contextRegistry.refreshAll?.();
+    let lastDate = getLocalTodayString();
+    let timer: ReturnType<typeof setTimeout>;
+    const schedule = () => {
+      clearTimeout(timer);
+      if (document.hidden) return;
+      const date = getLocalTodayString();
+      if (date !== lastDate) {
+        lastDate = date;
+        lastFoodDate.current = date;
+        setSelectedFoodDateRef.current(date);
+        void contextRegistry.refreshAll?.();
       }
-    }, 60000);
+      const midnight = new Date();
+      midnight.setHours(24, 0, 0, 0);
+      timer = setTimeout(schedule, Math.max(1000, midnight.getTime() - Date.now() + 100));
+    };
+    document.addEventListener('visibilitychange', schedule);
+    schedule();
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', schedule);
+    };
+  }, [isAuthenticated]);
 
-    return () => { clearInterval(midnightCheckInterval); };
-  }, [isAuthenticated]); // Uses ref for setSelectedFoodDate
-
-  // ═══════════════════════════════════════════════════════════════
   // Refetch food/nutrition/supplements when date changes
   // ═══════════════════════════════════════════════════════════════
   useEffect(() => {
     if (!isAuthenticated || !userCtx.user?.id) return;
-    if (!initialLoadDone.current) return;
+    if (!initialLoadDone.current || lastFoodDate.current === nutritionCtx.selectedFoodDate) return;
+    lastFoodDate.current = nutritionCtx.selectedFoodDate;
     contextRegistry.fetchFoodLog?.(false);
     contextRegistry.fetchNutrition?.(false);
     contextRegistry.fetchSupplementLogs?.(false);
@@ -922,7 +898,7 @@ function AppContextInner({ children }: { children: React.ReactNode }) {
 
     // Global refresh
     refreshAll,
-    initialDataLoaded,
+    initialDataLoaded, homeDataReady,
   }), [
     user, userProfile, userLoading, refetchUser,
     userSettings, setUserSettings,
@@ -949,7 +925,7 @@ function AppContextInner({ children }: { children: React.ReactNode }) {
     userFoods, userFoodsLoading,
     progressPhotos, progressPhotosLoading,
     supplementCatalog, supplementCatalogLoading,
-    refreshAll, initialDataLoaded, updateWaterTarget,
+    refreshAll, initialDataLoaded, homeDataReady, updateWaterTarget,
   ]);
 
   return (

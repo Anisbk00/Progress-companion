@@ -1,0 +1,46 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { foregroundTask } from '../src/lib/performance/foreground.ts';
+
+test('polling waits for connectivity, serializes requests and cleans up on hide and disposal', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  globalThis.document = Object.assign(new EventTarget(), { hidden: false });
+  globalThis.window = new EventTarget();
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { onLine: false } });
+  const calls = [];
+  const start = () => foregroundTask(signal => new Promise(resolve => {
+    calls.push({ signal, resolve });
+  }), 100, true, 'refresh');
+  const tick = () => t.mock.timers.tick(500);
+  start()();
+  const stop = start();
+  tick();
+  assert.equal(calls.length, 0);
+  navigator.onLine = true;
+  window.dispatchEvent(new Event('online'));
+  tick();
+  window.dispatchEvent(new Event('refresh'));
+  window.dispatchEvent(new Event('refresh'));
+  tick();
+  assert.equal(calls.length, 1);
+  calls[0].resolve();
+  await Promise.resolve();
+  tick();
+  assert.equal(calls.length, 2);
+  document.hidden = true;
+  document.dispatchEvent(new Event('visibilitychange'));
+  assert.ok(calls[1].signal.aborted);
+  calls[1].resolve();
+  await Promise.resolve();
+  tick();
+  assert.equal(calls.length, 2);
+  document.hidden = false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  tick();
+  assert.equal(calls.length, 3);
+  stop();
+  assert.ok(calls[2].signal.aborted);
+  window.dispatchEvent(new Event('refresh'));
+  tick();
+  assert.equal(calls.length, 3);
+});

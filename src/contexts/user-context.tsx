@@ -295,44 +295,52 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
   // Network status
   // ═══════════════════════════════════════════════════════════════
   useEffect(() => {
-    const handleBackOnline = () => {
-      setIsOnline(true);
-      if (isAuthenticated && user?.id) {
-        contextRegistry.refreshAll?.();
+    let disposed = false;
+    let connected = checkIsOnline();
+    setIsOnline(connected);
+    let listener: { remove: () => Promise<void> } | undefined;
+    let receivedEvent = false;
+    const change = (online: boolean) => {
+      if (disposed || online === connected) return;
+      connected = online;
+      setIsOnline(online);
+      if (online && isAuthenticated && user?.id) {
+        void contextRegistry.refreshAll?.();
       }
     };
-    const handleOffline = () => {
-      setIsOnline(false);
+    const online = () => change(true);
+    const offline = () => change(false);
+    const listenWeb = () => {
+      if (disposed) return;
+      window.addEventListener('online', online);
+      window.addEventListener('offline', offline);
+      change(checkIsOnline());
     };
 
     if (isNative) {
-      let listenerHandle: any = null;
-      import('@capacitor/network').then(({ Network }) => {
-        Network.getStatus().then(status => {
-          setIsOnline(status.connected);
+      void import('@capacitor/network').then(async ({ Network }) => {
+        if (disposed) return;
+        const handle = await Network.addListener('networkStatusChange', status => {
+          receivedEvent = true;
+          change(status.connected);
         });
-        Network.addListener('networkStatusChange', (status) => {
-          if (status.connected) {
-            handleBackOnline();
-          } else {
-            handleOffline();
-          }
-        }).then(h => { listenerHandle = h; });
-      }).catch(() => {
-        window.addEventListener('online', handleBackOnline);
-        window.addEventListener('offline', handleOffline);
-      });
-      return () => {
-        listenerHandle?.remove?.();
-      };
+        if (disposed) {
+          await handle.remove();
+          return;
+        }
+        listener = handle;
+        const status = await Network.getStatus().catch(() => null);
+        if (!receivedEvent && status) change(status.connected);
+      }).catch(listenWeb);
     } else {
-      window.addEventListener('online', handleBackOnline);
-      window.addEventListener('offline', handleOffline);
-      return () => {
-        window.removeEventListener('online', handleBackOnline);
-        window.removeEventListener('offline', handleOffline);
-      };
+      listenWeb();
     }
+    return () => {
+      disposed = true;
+      void listener?.remove().catch(() => {});
+      window.removeEventListener('online', online);
+      window.removeEventListener('offline', offline);
+    };
   }, [isAuthenticated, user?.id]);
 
   // ═══════════════════════════════════════════════════════════════

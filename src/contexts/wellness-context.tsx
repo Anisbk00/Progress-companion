@@ -155,7 +155,7 @@ export function WellnessProvider({ children }: { children: React.ReactNode }) {
   }, [isAuthenticated, authUser?.id]);
 
   const isMounted = useRef(true);
-  useEffect(() => { return () => { isMounted.current = false; }; }, []);
+  useEffect(() => { isMounted.current = true; return () => { isMounted.current = false; }; }, []);
 
   // Stop loading for unauthenticated users
   useEffect(() => {

@@ -73,26 +73,24 @@ const SettingsSheet = dynamic(() => import('@/components/settings/SettingsPage')
   loading: () => <div className="flex items-center justify-center p-8"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div></div>,
 });
 
-// PERFORMANCE: Smart preloading — use requestIdleCallback instead of
-// requestAnimationFrame. This loads JS bundles ONLY when the main thread
-// is idle, preventing interference with the initial render.
-// Previously: requestAnimationFrame loaded ALL 5 bundles immediately,
-// competing with the home screen for CPU → slower first paint.
-// Now: Bundles load during idle time → faster first paint + faster navigation.
-if (typeof window !== 'undefined') {
-  const scheduleIdle = (window as any).requestIdleCallback || ((cb: () => void) => setTimeout(cb, 200));
-  scheduleIdle(() => {
-    // Priority order: most likely tabs first
-    import('@/components/fitness/analytics-page').catch(() => {});
-    import('@/components/fitness/foods-page').catch(() => {});
-  });
-  // Lower priority: load these even later
-  const scheduleIdle2 = (window as any).requestIdleCallback || ((cb: () => void) => setTimeout(cb, 1000));
-  scheduleIdle2(() => {
-    import('@/components/fitness/workouts-page-v2').catch(() => {});
-    import('@/components/fitness/profile-page').catch(() => {});
-    import('@/components/settings/SettingsPage').catch(() => {});
-  });
+// Load code on navigation intent. Avoid prefetching API data already owned by providers.
+const tabBundles: Record<string, () => Promise<unknown>> = {
+  foods: () => import('@/components/fitness/foods-page'),
+  workouts: () => import('@/components/fitness/workouts-page-v2'),
+  analytics: () => import('@/components/fitness/analytics-page'),
+  community: () => import('@/components/community/community-page'),
+  profile: () => import('@/components/fitness/profile-page'),
+};
+
+function warmTab(tab: string) {
+  const connection = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
+  if (navigator.onLine !== false && !connection?.saveData) void tabBundles[tab]?.().catch(() => {});
+}
+
+function VisitedTab({ active, children }: { active: boolean; children: React.ReactNode }) {
+  const [visited, setVisited] = useState(active);
+  useEffect(() => { if (active) setVisited(true); }, [active]);
+  return active || visited ? <>{children}</> : null;
 }
 
 // ssr: false — prevents server-rendering themed splash content.
@@ -121,7 +119,7 @@ import {
 import { useLocale } from "@/lib/i18n/locale-context";
 import type { TranslationKey } from "@/lib/i18n/translations";
 import { forceUnlockScroll } from "@/lib/scroll-lock";
-import { prefetchTab, registerDefaultFetchers } from "@/lib/performance/tab-prefetcher";
+import { foregroundTask } from "@/lib/performance/foreground";
 
 // ═══════════════════════════════════════════════════════════════
 // Types
@@ -337,24 +335,13 @@ function ProgressCompanionHome() {
   const { t } = useLocale();
   const [mounted, setMounted] = useState(false);
 
-  // PERFORMANCE: Register default API fetchers for tab prefetching.
-  // This enables instant tab switches by prefetching data on hover/touch.
-  // Register once on mount — fetchers are stable references.
-  const prefetchRegistered = useRef(false);
-  useEffect(() => {
-    if (!prefetchRegistered.current) {
-      registerDefaultFetchers();
-      prefetchRegistered.current = true;
-    }
-  }, []);
-  
   // SPLASH STATE - Initialize properly on client only
   // On server: always show splash (splashVisible=true, skipSplash=false)
   // On client: check if we should skip based on navigation type
   // Use module-level flag as initial state to prevent flash of splash on back-nav
   const [skipSplash, setSkipSplash] = useState(__splashHasBeenShown);
   const [splashVisible, setSplashVisible] = useState(!__splashHasBeenShown);
-  const [minTimeElapsed, setMinTimeElapsed] = useState(false);
+
   // Controls whether the main content is interactive after splash dismissal.
   // Prevents the "frozen page" feel when React is still reconciling after data arrives.
   const [interactive, setInteractive] = useState(__splashHasBeenShown); // Skip on back-nav
@@ -384,59 +371,17 @@ function ProgressCompanionHome() {
   
   // ═══ Active Experiment State (Home Reminder) ═══
   const [activeExperiment, setActiveExperiment] = useState<ActiveExperiment | null>(null);
-  const activeExperimentFetchedRef = useRef(false);
-
-  // Stable fetch function for active experiment
-  const fetchActiveExperiment = useCallback(async () => {
-    if (!isAuthenticated) return;
-    try {
-      const res = await apiFetch('/api/experiments');
-      if (!res.ok) return;
+  useEffect(() => {
+    if (!isAuthenticated || activeTab !== 'home') return;
+    return foregroundTask(async signal => {
+      const res = await apiFetch('/api/experiments', { signal });
+      if (!res.ok || signal.aborted) return;
       const data = await res.json();
-      const active = (data.experiments || []).find(
-        (e: any) => e.status === 'active'
-      );
-      setActiveExperiment(active ? {
-        id: active.id,
-        title: active.title,
-        category: active.category,
-        duration: active.duration,
-        startDate: active.startDate,
-        endDate: active.endDate,
-        dailyActions: active.dailyActions || [],
-      } : null);
-    } catch {
-      // Silent — non-critical reminder
-    }
-  }, [isAuthenticated]);
-
-  // Initial fetch + background polling
-  useEffect(() => {
-    if (!isAuthenticated) return;
-    fetchActiveExperiment();
-    activeExperimentFetchedRef.current = true;
-    const interval = setInterval(fetchActiveExperiment, 60000);
-    return () => clearInterval(interval);
-  }, [isAuthenticated, fetchActiveExperiment]);
-
-  // Refetch when switching to Home tab (experiment may have been started/completed on another tab)
-  useEffect(() => {
-    if (activeTab === 'home' && isAuthenticated && activeExperimentFetchedRef.current) {
-      fetchActiveExperiment();
-    }
-  }, [activeTab, isAuthenticated, fetchActiveExperiment]);
-
-  // Real-time: Listen for experiment changes from profile page (start/complete)
-  useEffect(() => {
-    if (!isAuthenticated) return;
-    const handleExperimentChanged = () => {
-      fetchActiveExperiment();
-    };
-    window.addEventListener('progress-companion:experiment-changed', handleExperimentChanged);
-    return () => {
-      window.removeEventListener('progress-companion:experiment-changed', handleExperimentChanged);
-    };
-  }, [isAuthenticated, fetchActiveExperiment]);
+      if (signal.aborted) return;
+      const active = data.experiments?.find((e: { status: string }) => e.status === 'active');
+      setActiveExperiment(active ? { ...active, dailyActions: active.dailyActions ?? [] } : null);
+    }, 60_000, true, 'progress-companion:experiment-changed');
+  }, [isAuthenticated, activeTab]);
 
   // Safety: Force unlock scroll when tab changes to prevent stuck scroll locks
   useEffect(() => {
@@ -456,8 +401,9 @@ function ProgressCompanionHome() {
   // Listen for workout tracking state changes from workouts page
   useEffect(() => {
     const checkTrackingState = () => {
-      const tracking = localStorage.getItem('workout-tracking') === 'true';
-      setIsWorkoutTracking(tracking);
+      try {
+        setIsWorkoutTracking(localStorage.getItem('workout-tracking') === 'true');
+      } catch { /* Same-tab workout events still work without storage. */ }
     };
     
     // Check on mount
@@ -502,16 +448,22 @@ function ProgressCompanionHome() {
     // This must run BEFORE any other splash logic to prevent flash.
     // The ref guard ensures that even if this effect runs multiple times
     // (React Strict Mode), the splash can never be re-enabled.
-    const returnToProfile = sessionStorage.getItem('return-to-profile');
-    const skipSplashFlag = sessionStorage.getItem('skip-splash');
+    let returnToProfile: string | null = null;
+    let skipSplashFlag: string | null = null;
+    try {
+      returnToProfile = sessionStorage.getItem('return-to-profile');
+      skipSplashFlag = sessionStorage.getItem('skip-splash');
+    } catch { /* Storage is optional. */ }
     
     if (returnToProfile === 'true' || skipSplashFlag === 'true') {
       // Immediately lock splash skip — no future effect can undo this
       splashSkippedRef.current = true;
       __splashHasBeenShown = true;
       // Clear all splash-related sessionStorage flags
-      sessionStorage.removeItem('return-to-profile');
-      sessionStorage.removeItem('skip-splash');
+      try {
+        sessionStorage.removeItem('return-to-profile');
+        sessionStorage.removeItem('skip-splash');
+      } catch {}
       document.documentElement.classList.remove('no-splash');
       // Remove the inline <style> guard injected by layout.tsx — React now controls visibility
       try { document.getElementById('splash-skip-guard')?.remove(); } catch {}
@@ -569,19 +521,7 @@ function ProgressCompanionHome() {
     }
   }, []); // Run once on mount
   
-  // Start minimum time timer (2 seconds — enough for splash animation + auth resolution)
-  // Reduced from 5s: data loads in parallel during splash; blocking beyond animation
-  // duration creates an unresponsive feel that is not production-ready.
-  useEffect(() => {
-    if (skipSplash || splashSkippedRef.current) return;
-
-    const timer = setTimeout(() => {
-      setMinTimeElapsed(true);
-    }, 2000); // 2s — covers splash entrance animation + initial network round-trip
-
-    return () => clearTimeout(timer);
-  }, [skipSplash]);
-  
+  // Fast sessions should not wait for a fixed splash animation.
   // Mount flag
   useEffect(() => {
     setMounted(true);
@@ -681,7 +621,7 @@ function ProgressCompanionHome() {
     userFoodsLoading,
     progressPhotosLoading,
     supplementCatalogLoading,
-    initialDataLoaded,
+    homeDataReady,
   } = useApp();
   
   // ═══════════════════════════════════════════════════════════════
@@ -708,15 +648,8 @@ function ProgressCompanionHome() {
   // Live timestamp that updates every minute to keep greeting accurate
   const [currentTimestamp, setCurrentTimestamp] = useState(() => new Date());
   
-  // Update timestamp every minute to ensure greeting stays correct after midnight
-  useEffect(() => {
-    const interval = setInterval(() => {
-      setCurrentTimestamp(new Date());
-    }, 60000); // Update every minute
-    
-    return () => clearInterval(interval);
-  }, []);
-  
+  useEffect(() => foregroundTask(async () => setCurrentTimestamp(new Date()), 60_000), []);
+
   // The food diary may be showing a previous day when returning Home.
   const homeDate = format(currentTimestamp, 'yyyy-MM-dd');
   useEffect(() => {
@@ -1015,9 +948,12 @@ function ProgressCompanionHome() {
     { id: 'profile', label: t('nav.profile'), icon: User },
   ];
 
-  // Tab IDs for prefetch (stable reference)
-  const tabIds = tabs.map(t => t.id);
-  
+  useEffect(() => {
+    if (!refreshError) return;
+    const timer = setTimeout(() => setRefreshError(null), 5000);
+    return () => clearTimeout(timer);
+  }, [refreshError]);
+
   // Pull to refresh with proper error handling and state recovery
   // Uses ref-based lock to prevent race conditions with tab focus refresh
   const handleRefresh = useCallback(async (includeInsights = true): Promise<void> => {
@@ -1046,7 +982,7 @@ function ProgressCompanionHome() {
         setRefreshError(errorMessage);
         
         // Auto-clear error after 5 seconds
-        setTimeout(() => setRefreshError(null), 5000);
+
       }
     } catch (error) {
       // Log error only in development to avoid exposing internal structure
@@ -1054,7 +990,7 @@ function ProgressCompanionHome() {
       setRefreshError('An unexpected error occurred. Please try again.');
       
       // Auto-clear error after 5 seconds
-      setTimeout(() => setRefreshError(null), 5000);
+
     } finally {
       // Always clear both loading state and ref lock
       setIsRefreshing(false);
@@ -1079,7 +1015,7 @@ function ProgressCompanionHome() {
   useTabFocus(
     useCallback(() => {
       // Check ref lock to prevent race condition
-      if (!isAuthenticated || isRefreshInProgressRef.current) return;
+      if (!isAuthenticated || !isOnline || document.hidden || isRefreshInProgressRef.current) return;
       
       // Only refresh if more than 30 seconds since last tab focus refresh
       const now = Date.now();
@@ -1087,36 +1023,12 @@ function ProgressCompanionHome() {
       lastTabFocusRefreshRef.current = now;
       
       void handleRefresh(false);
-    }, [isAuthenticated, handleRefresh]),
-    [isAuthenticated, handleRefresh],
+    }, [isAuthenticated, handleRefresh, isOnline]),
+    [isAuthenticated, handleRefresh, isOnline],
     { throttleMs: 30000 } // Minimum 30 seconds between tab focus refreshes
   );
   
-  // Onboarding completion removed — personalization handled by SetupModal
-  
-  // ═══════════════════════════════════════════════════════════════
-  // DATA LOADING — All data fetched during splash
-  // The splash screen covers the full data fetch cycle so the user
-  // never sees loading spinners or empty states after splash dismisses.
-  // All 9 parallel fetches (user, targets, nutrition, food log,
-  // measurements, workouts, hydration, steps, analytics) start
-  // immediately via refreshAll() and the splash waits for all to settle.
-  // ═══════════════════════════════════════════════════════════════
-
-  // ═══ ALL DATA LOADING ═══
-  // Splash waits for ALL data so the home page appears fully ready.
-  // refreshAll() starts all 17 fetches in parallel during splash — no sequential waits.
-  // The safety timeout (8s) prevents infinite splash if a fetch hangs.
-  const isCriticalDataLoading = isAuthenticated && (
-    !user?.id ||
-    !userSettings ||
-    !targets ||
-    userLoading ||
-    targetsLoading ||
-    nutritionLoading ||
-    foodLogLoading
-  );
-
+  // Home waits for its own data. Secondary sections render independently.
   const isBackgroundDataLoading = 
     measurementsLoading ||
     workoutsLoading ||
@@ -1132,16 +1044,7 @@ function ProgressCompanionHome() {
     progressPhotosLoading ||
     supplementCatalogLoading;
 
-  // All data: splash waits for everything so home page is instantly ready
-  const isAllDataLoading = isCriticalDataLoading || isBackgroundDataLoading;
-
-  // App ready once refreshAll() has resolved AND all data is loaded.
-  // initialDataLoaded is the key gate — it only becomes true after refreshAll()
-  // has fully resolved (all 17 fetches settled). This prevents the bug where
-  // loading flags are prematurely false (reset by "unauthenticated user" effects)
-  // while fetchUser hasn't completed yet, causing a visible double-reload.
-  // Auth gate prevents flash of login → home (isAuthenticated starts false).
-  const isAppReadyComputed = !authLoading && (!isAuthenticated || (initialDataLoaded && !isAllDataLoading));
+  const isAppReadyComputed = !authLoading && (!isAuthenticated || homeDataReady);
 
   // STABLE READY GATE: Once isAppReady becomes true, it latches to true.
   // This prevents the splash screen from "reloading" if loading states briefly
@@ -1151,65 +1054,7 @@ function ProgressCompanionHome() {
   if (isAppReadyComputed) appReadyLatchedRef.current = true;
   const isAppReady = appReadyLatchedRef.current;
 
-  // Track when heavy UI computations are done (body score, AI insights, etc.)
-  const [heavyComputationsDone, setHeavyComputationsDone] = useState(false);
-  // Latch: once heavyComputationsDone is true, it stays true
-  const heavyComputationsLatchedRef = useRef(false);
-
-  // Defer heavy computations until after data is loaded
-  // This prevents blocking the main thread during splash
-  useEffect(() => {
-    if (!isAppReady || heavyComputationsLatchedRef.current) return;
-
-    // Use requestIdleCallback to run heavy computations during idle time
-    // This ensures the UI remains responsive
-    const runHeavyComputations = () => {
-      // Small delay to let React finish initial render
-      setTimeout(() => {
-        heavyComputationsLatchedRef.current = true;
-        setHeavyComputationsDone(true);
-      }, 100);
-    };
-
-    if ('requestIdleCallback' in window) {
-      requestIdleCallback(runHeavyComputations, { timeout: 500 });
-    } else {
-      runHeavyComputations();
-    }
-  }, [isAppReady]);
-  
-  // ═══════════════════════════════════════════════════════════════
-  // SPLASH SCREEN LOGIC - Wait for ALL data + preload lazy tabs
-  // ═══════════════════════════════════════════════════════════════
-  
-  // Preload lazy tab chunks during splash so tabs are instant on first tap
-  useEffect(() => {
-    if (!splashVisible || skipSplash) return;
-    // Use requestIdleCallback to preload chunks without blocking splash animation
-    const preload = (fn: () => Promise<unknown>) => {
-      if ('requestIdleCallback' in window) {
-        requestIdleCallback(() => fn().catch(() => {}));
-      } else {
-        setTimeout(() => fn().catch(() => {}), 100);
-      }
-    };
-    preload(() => import('@/components/fitness/foods-page'));
-    preload(() => import('@/components/fitness/workouts-page-v2'));
-    preload(() => import('@/components/fitness/analytics-page'));
-    preload(() => import('@/components/fitness/profile-page'));
-    preload(() => import('@/components/iron-coach/iron-coach-chat'));
-    preload(() => import('@/components/settings/SettingsPage'));
-  }, [splashVisible, skipSplash]);
-
-  // Dismiss splash when: critical data is ready, minimum time elapsed,
-  // and heavy computations are done. Background data loads after splash —
-  // secondary sections show loading states until their data arrives.
-  // The inner SplashScreen handles its own exit animation (150ms delay + 500ms CSS).
-  // We unlock interaction + scroll immediately so the page is usable the instant splash fades.
-  // Compute a STABLE isLoading for the splash: once all conditions are met (false),
-  // it latches to false permanently. This prevents the splash from "reloading" if
-  // any upstream loading state briefly flickers back to true.
-  const splashLoadingComputed = !isAppReady || !minTimeElapsed || !heavyComputationsDone;
+  const splashLoadingComputed = !isAppReady;
   const splashLoadingLatchedRef = useRef(true);
   if (!splashLoadingComputed) splashLoadingLatchedRef.current = false;
 
@@ -1217,18 +1062,14 @@ function ProgressCompanionHome() {
     // If splash was skipped (back nav, return from settings), never show it
     if (skipSplash || splashSkippedRef.current) return;
 
-    // Wait until conditions are met:
-    // - Auth check complete + critical data loaded (isAppReady)
-    // - Heavy computations done (body score, etc.)
-    // - Minimum splash animation time elapsed
-    if (isAppReady && heavyComputationsDone && minTimeElapsed && splashVisible) {
+    if (isAppReady && splashVisible) {
       // Unlock interaction + scroll immediately — the user can scroll as splash fades out.
       // forceUnlockScroll ensures the body is scrollable even if SplashScreen's
       // internal scroll lock hasn't cleaned up yet (isLoading may still be true).
       setInteractive(true);
       forceUnlockScroll();
       __splashHasBeenShown = true;
-      sessionStorage.setItem('splash-shown', 'true');
+      try { sessionStorage.setItem('splash-shown', 'true'); } catch {}
       // Persist to sessionStorage so resume-from-background skips splash
       try { sessionStorage.setItem('pc-splash-shown', 'true'); } catch {}
 
@@ -1240,7 +1081,7 @@ function ProgressCompanionHome() {
 
       return () => clearTimeout(timer);
     }
-  }, [isAppReady, heavyComputationsDone, minTimeElapsed, splashVisible, skipSplash]);
+  }, [isAppReady, splashVisible, skipSplash]);
   
   // Track when splash overlay is fully gone from DOM (after fade animation)
   // This unmounts the SplashScreen component, releasing its internal scroll lock
@@ -1266,10 +1107,10 @@ function ProgressCompanionHome() {
     const timer = setTimeout(() => {
       setInteractive(true);
       setSplashVisible(false);
-      setHeavyComputationsDone(true);
+
       __splashHasBeenShown = true;
       splashSkippedRef.current = true;
-      sessionStorage.setItem('splash-shown', 'true');
+      try { sessionStorage.setItem('splash-shown', 'true'); } catch {}
       // Persist to sessionStorage so resume-from-background skips splash
       try { sessionStorage.setItem('pc-splash-shown', 'true'); } catch {}
       // Force unlock scroll — the SplashScreen's internal lock
@@ -1294,7 +1135,7 @@ function ProgressCompanionHome() {
         // Main app content — block taps until React has finished rendering after splash
         <div 
           className="fixed inset-0 bg-background flex flex-col overflow-hidden"
-          style={!interactive ? { pointerEvents: 'none' } : undefined}
+          style={!interactive && splashVisible ? { pointerEvents: 'none' } : undefined}
         >
           {/* Skip Link for Keyboard Navigation */}
           <a
@@ -1318,12 +1159,13 @@ function ProgressCompanionHome() {
             role="main"
             aria-label="Main content area"
           >
-            {/* Tab content — all tabs stay mounted, only active is visible (preserves state & scroll) */}
+            {/* Mount on first visit, then retain drafts, scroll position and live tracking. */}
             <div
-              className={cn('tab-panel absolute inset-0 overflow-y-auto', activeTab === 'home' ? 'tab-panel-active' : 'tab-panel-inactive', !isWorkoutTracking && 'pb-28')}
+              className={cn('tab-panel absolute inset-0 overflow-y-auto', activeTab === 'home' ? 'tab-panel-active' : 'tab-panel-inactive', !isWorkoutTracking && 'pb-[calc(7rem+env(safe-area-inset-bottom,0px))]')}
               role="region"
               aria-label="Home dashboard"
               aria-hidden={activeTab !== 'home'}
+              inert={activeTab !== 'home'}
             >
                   <ErrorBoundary 
                     onReset={handleRefresh} 
@@ -1406,6 +1248,7 @@ function ProgressCompanionHome() {
 
                 {/* ═══ LIVE PROGRESS MIRROR ═══ */}
                 <ProgressMirrorPreview
+                  active={activeTab === 'home'}
                   trend={progressTrend}
                   weight={latestWeight?.value}
                   weightUnit={latestWeight?.unit}
@@ -1417,14 +1260,15 @@ function ProgressCompanionHome() {
             </div>
             
             <div
-              className={cn('tab-panel absolute inset-0 overflow-y-auto', activeTab === 'foods' ? 'tab-panel-active' : 'tab-panel-inactive', !isWorkoutTracking && 'pb-28')}
+              className={cn('tab-panel absolute inset-0 overflow-y-auto', activeTab === 'foods' ? 'tab-panel-active' : 'tab-panel-inactive', !isWorkoutTracking && 'pb-[calc(7rem+env(safe-area-inset-bottom,0px))]')}
               role="region"
               aria-label="Foods and nutrition tracking"
               aria-hidden={activeTab !== 'foods'}
+              inert={activeTab !== 'foods'}
             >
               <ErrorBoundary showDetails={process.env.NODE_ENV === 'development'}>
                 <Suspense fallback={null}>
-                  <FoodsPage />
+                  <VisitedTab active={activeTab === 'foods'}><FoodsPage /></VisitedTab>
                 </Suspense>
               </ErrorBoundary>
             </div>
@@ -1434,50 +1278,54 @@ function ProgressCompanionHome() {
               role="region"
               aria-label="Community"
               aria-hidden={activeTab !== 'community'}
+              inert={activeTab !== 'community'}
             >
               <ErrorBoundary showDetails={process.env.NODE_ENV === 'development'}>
                 <Suspense fallback={null}>
-                  <CommunityPage onDepthChange={setIsInsideCommunity} />
+                  <VisitedTab active={activeTab === 'community'}><CommunityPage onDepthChange={setIsInsideCommunity} /></VisitedTab>
                 </Suspense>
               </ErrorBoundary>
             </div>
             
             <div
-              className={cn('tab-panel absolute inset-0 overflow-y-auto', activeTab === 'workouts' ? 'tab-panel-active' : 'tab-panel-inactive', !isWorkoutTracking && 'pb-28')}
+              className={cn('tab-panel absolute inset-0 overflow-y-auto', activeTab === 'workouts' ? 'tab-panel-active' : 'tab-panel-inactive', !isWorkoutTracking && 'pb-[calc(7rem+env(safe-area-inset-bottom,0px))]')}
               role="region"
               aria-label="Workouts and activity tracking"
               aria-hidden={activeTab !== 'workouts'}
+              inert={activeTab !== 'workouts'}
             >
               <ErrorBoundary showDetails={process.env.NODE_ENV === 'development'}>
                 <Suspense fallback={null}>
-                  <WorkoutsPage />
+                  <VisitedTab active={activeTab === 'workouts' || isWorkoutTracking}><WorkoutsPage /></VisitedTab>
                 </Suspense>
               </ErrorBoundary>
             </div>
             
             <div
-              className={cn('tab-panel absolute inset-0 overflow-y-auto', activeTab === 'analytics' ? 'tab-panel-active' : 'tab-panel-inactive', !isWorkoutTracking && 'pb-28')}
+              className={cn('tab-panel absolute inset-0 overflow-y-auto', activeTab === 'analytics' ? 'tab-panel-active' : 'tab-panel-inactive', !isWorkoutTracking && 'pb-[calc(7rem+env(safe-area-inset-bottom,0px))]')}
               role="region"
               aria-label="Analytics and insights"
               aria-hidden={activeTab !== 'analytics'}
+              inert={activeTab !== 'analytics'}
             >
               <ErrorBoundary showDetails={process.env.NODE_ENV === 'development'}>
                 <Suspense fallback={null}>
-                  <AnalyticsPage />
+                  <VisitedTab active={activeTab === 'analytics'}><AnalyticsPage /></VisitedTab>
                 </Suspense>
               </ErrorBoundary>
             </div>
             
             <div
-              className={cn('tab-panel absolute inset-0 overflow-y-auto', activeTab === 'profile' ? 'tab-panel-active' : 'tab-panel-inactive', !isWorkoutTracking && 'pb-28')}
+              className={cn('tab-panel absolute inset-0 overflow-y-auto', activeTab === 'profile' ? 'tab-panel-active' : 'tab-panel-inactive', !isWorkoutTracking && 'pb-[calc(7rem+env(safe-area-inset-bottom,0px))]')}
               role="region"
               aria-label="User profile and settings"
               aria-hidden={activeTab !== 'profile'}
+              inert={activeTab !== 'profile'}
             >
               <div className="px-4 py-4">
                 <ErrorBoundary showDetails={process.env.NODE_ENV === 'development'}>
                   <Suspense fallback={null}>
-                    <ProfilePage onOpenSettings={() => setSettingsOpen(true)} />
+                    <VisitedTab active={activeTab === 'profile'}><ProfilePage onOpenSettings={() => setSettingsOpen(true)} /></VisitedTab>
                   </Suspense>
                 </ErrorBoundary>
               </div>
@@ -1505,12 +1353,13 @@ function ProgressCompanionHome() {
       {/* Hidden during workout tracking or food scanning */}
       {!isWorkoutTracking && !isInsideCommunity && !isFoodScanning && (
         <nav
-          className="fixed bottom-3 left-0 right-0 z-40"
+          className="fixed left-0 right-0 z-40"
+          style={{ bottom: 'calc(0.75rem + env(safe-area-inset-bottom, 0px))' }}
           role="navigation"
           aria-label="Main navigation"
         >
-          <div className="flex justify-center px-4">
-            <div className="inline-flex items-center gap-1 rounded-[1.75rem] bg-white/70 dark:bg-white/10 backdrop-blur-2xl border border-white/50 dark:border-white/10 shadow-lg shadow-black/[0.06] dark:shadow-black/30 px-1.5 py-1.5">
+          <div className="flex justify-center px-2">
+            <div className="inline-flex max-w-full items-center gap-1 rounded-[1.75rem] bg-white/70 dark:bg-white/10 backdrop-blur-2xl border border-white/50 dark:border-white/10 shadow-lg shadow-black/[0.06] dark:shadow-black/30 px-1.5 py-1.5">
               {tabs.map((tab) => {
                 const Icon = tab.icon;
                 const isActive = activeTab === tab.id;
@@ -1518,13 +1367,12 @@ function ProgressCompanionHome() {
                   <button
                     key={tab.id}
                     onClick={() => setActiveTab(tab.id)}
-                    onPointerEnter={() => prefetchTab(tab.id as any, user?.id)}
-                    onTouchStart={() => prefetchTab(tab.id as any, user?.id)}
+                    onPointerEnter={() => warmTab(tab.id)}
+                    onFocus={() => warmTab(tab.id)}
                     aria-current={isActive ? "page" : undefined}
                     aria-label={tab.label}
-                    tabIndex={isActive ? 0 : -1}
                     className={cn(
-                      "relative flex items-center justify-center w-12 h-12 rounded-[1.35rem] transition-all duration-300 ease-out btn-press",
+                      "relative flex items-center justify-center w-12 min-w-0 h-12 rounded-[1.35rem] transition-all duration-300 ease-out btn-press",
                       isActive
                         ? "bg-emerald-500/15 dark:bg-emerald-400/15 text-emerald-500 dark:text-emerald-400"
                         : "text-muted-foreground/40 hover:text-muted-foreground/70 active:scale-92"
@@ -1617,12 +1465,17 @@ const IdentityHeader = React.memo(function IdentityHeader({
   const [showScorePopup, setShowScorePopup] = React.useState(false);
   const popupTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  useEffect(() => () => {
+    if (popupTimeout.current) clearTimeout(popupTimeout.current);
+  }, []);
+
   const handleRingPress = useCallback(() => {
     setShowScorePopup(prev => !prev);
     if (popupTimeout.current) clearTimeout(popupTimeout.current);
   }, []);
 
   const handleDismiss = useCallback(() => {
+    if (popupTimeout.current) clearTimeout(popupTimeout.current);
     popupTimeout.current = setTimeout(() => setShowScorePopup(false), 150);
   }, []);
 
@@ -2628,6 +2481,7 @@ const ExperimentReminderCard = React.memo(function ExperimentReminderCard({
 // ═══════════════════════════════════════════════════════════════
 
 const ProgressMirrorPreview = React.memo(function ProgressMirrorPreview({
+  active,
   trend,
   weight,
   weightUnit,
@@ -2636,6 +2490,7 @@ const ProgressMirrorPreview = React.memo(function ProgressMirrorPreview({
   units,
 }: {
   trend: 'up' | 'down' | 'stable';
+  active: boolean;
   weight?: number | null;
   weightUnit?: string;
   bodyFat?: number | null;
@@ -2681,13 +2536,20 @@ const ProgressMirrorPreview = React.memo(function ProgressMirrorPreview({
   const currentMetric = metrics[metricIndex] || metrics[0];
 
   useEffect(() => {
-    if (metrics.length <= 1) return;
-    const timer = setInterval(() => {
-      setMetricIndex(prev => (prev + 1) % metrics.length);
-    }, 4000);
-    return () => clearInterval(timer);
-  }, [metrics.length]);
-  
+    if (!active || metrics.length <= 1 || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const resume = () => {
+      clearInterval(timer);
+      if (!document.hidden) timer = setInterval(() => setMetricIndex(prev => (prev + 1) % metrics.length), 4000);
+    };
+    resume();
+    document.addEventListener('visibilitychange', resume);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', resume);
+    };
+  }, [active, metrics.length]);
+
   return (
     <motion.div
       className="px-5 py-3"
