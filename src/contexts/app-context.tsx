@@ -964,8 +964,9 @@ function AppContextInner({ children }: { children: React.ReactNode }) {
 // ═══════════════════════════════════════════════════════════════
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
+  const { user, isAuthenticated } = useSupabaseAuth();
   return (
-    <UserProvider>
+    <UserProvider key={isAuthenticated ? user?.id : 'signed-out'}>
       <NutritionProvider>
         <FitnessProvider>
           <WellnessProvider>

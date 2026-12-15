@@ -2,6 +2,7 @@ import { useState, useCallback, useEffect, useRef } from 'react';
 import { UserSettings, DEFAULT_SETTINGS } from '@/lib/types/settings';
 import { useSupabaseAuth } from '@/lib/supabase/auth-context';
 import { useToast } from '@/hooks/use-toast';
+import { changedSettings, mergeSettings } from '@/lib/settings-queue';
 import { apiFetch } from '@/lib/mobile-api';
 
 // ═══════════════════════════════════════════════════════════════
@@ -20,10 +21,6 @@ interface CachedSettings {
 
 // In-memory cache (shared across hook instances)
 let memoryCache: CachedSettings | null = null;
-
-// Global fetch lock to prevent concurrent fetches across hook instances
-let globalFetchInProgress = false;
-let globalFetchPromise: Promise<void> | null = null;
 
 function getMemoryCache(userId: string): UserSettings | null {
   if (!memoryCache) return null;
@@ -76,168 +73,179 @@ function setLocalStorageCache(userId: string, settings: UserSettings): void {
   }
 }
 
-export function useSettings() {
-  const { user } = useSupabaseAuth();
-  const [settings, setSettings] = useState<UserSettings | null>(() => {
-    // Try to load from caches immediately for instant UI
-    if (typeof window === 'undefined' || !user?.id) return null;
-    const memCached = getMemoryCache(user.id);
-    if (memCached) return memCached;
-    const lsCached = getLocalStorageCache(user.id);
-    if (lsCached) return lsCached;
-    return null;
-  });
-  
-  // Changed: Don't block UI - show cached/default content immediately
-  const [isLoading, setIsLoading] = useState(false);
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  
-  const { toast } = useToast();
-  const hasLoadedRef = useRef(false);
-  const lastUserIdRef = useRef<string | null>(null);
-  const mountedRef = useRef(true);
+type Patch = Partial<UserSettings>;
+type View = { settings: UserSettings | null; loading: boolean; refreshing: boolean };
 
-  // Re-read cache on mount in case it was updated elsewhere
-  useEffect(() => {
-    mountedRef.current = true;
-    if (user?.id) {
-      const memCached = getMemoryCache(user.id);
-      if (memCached && mountedRef.current) {
-        setSettings(memCached);
-      } else {
-        const lsCached = getLocalStorageCache(user.id);
-        if (lsCached && mountedRef.current) {
-          setSettings(lsCached);
-        }
-      }
-    }
-    return () => { mountedRef.current = false; };
-  }, [user?.id]);
+function createStore(owner: string) {
+  const listeners = new Set<(view: View) => void>();
+  const pending: Patch[] = [];
+  let confirmed = getMemoryCache(owner) ?? getLocalStorageCache(owner);
+  let reading: Promise<void> | null = null;
+  let writes = Promise.resolve();
+  let changed = 0;
+  let remoteChange = false;
+  const defaults = { ...DEFAULT_SETTINGS, user_id: owner } as UserSettings;
 
-  // Fetch settings - stable function with global lock to prevent race conditions
-  const fetchSettings = useCallback(async (forceRefresh = false) => {
-    if (!user?.id) return;
-    
-    // CRITICAL: Use global lock to prevent concurrent fetches across ALL hook instances
-    // This prevents the infinite loop when multiple components use this hook
-    if (globalFetchInProgress && globalFetchPromise) {
-      // Wait for the existing fetch to complete
-      await globalFetchPromise;
-      return;
+  function publish() {
+    const settings = pending.length ? pending.reduce<UserSettings>(mergeSettings, confirmed ?? defaults) : confirmed;
+    for (const listener of listeners) {
+      listener({ settings, loading: !!reading && !settings, refreshing: !!reading && !!settings });
     }
-    
-    // Skip if we already loaded for this user and not forcing refresh
-    if (hasLoadedRef.current && lastUserIdRef.current === user.id && !forceRefresh) {
-      return;
+  }
+
+  function accept(data: UserSettings) {
+    if (data.user_id !== owner) throw new Error('Settings account changed');
+    confirmed = data;
+    setMemoryCache(owner, data);
+    setLocalStorageCache(owner, data);
+  }
+
+  function refresh(force = false) {
+    if (pending.length) {
+      remoteChange = true;
+      return writes;
     }
-    
-    // Check memory cache first
-    const memCached = getMemoryCache(user.id);
-    if (memCached && !forceRefresh) {
-      setSettings(memCached);
-      hasLoadedRef.current = true;
-      lastUserIdRef.current = user.id;
-      return;
+    if (reading && !force) return reading;
+    if (!force && getMemoryCache(owner)) {
+      publish();
+      return Promise.resolve();
     }
-    
-    // Try localStorage for instant display
-    const lsCached = getLocalStorageCache(user.id);
-    if (lsCached && !hasLoadedRef.current) {
-      setSettings(lsCached);
-      // Continue to fetch fresh data in background
-    }
-    
-    // Set global lock BEFORE any async operations
-    globalFetchInProgress = true;
-    let resolveFetch: () => void;
-    globalFetchPromise = new Promise<void>(resolve => { resolveFetch = resolve; });
-    
-    try {
-      if (hasLoadedRef.current) {
-        setIsRefreshing(true);
-      } else {
-        setIsLoading(true);
-      }
-      
-      const res = await apiFetch('/api/settings');
+    const version = ++changed;
+    const task = Promise.resolve().then(async () => {
+      const res = await apiFetch('/api/settings', { cache: 'no-store' });
       if (!res.ok) throw new Error('Failed to load settings');
       const data = await res.json();
-      
-      setSettings(data);
-      setMemoryCache(user.id, data);
-      setLocalStorageCache(user.id, data);
-      hasLoadedRef.current = true;
-      lastUserIdRef.current = user.id;
-    } catch (error) {
-      // Only show error if we have no cached data
-      if (!hasLoadedRef.current) {
-        toast({
-          title: "Error loading settings",
-          description: "Could not retrieve your preferences.",
-          variant: "destructive"
-        });
+      if (version === changed && listeners.size) {
+        if (data.user_id !== owner) throw new Error('Settings account changed');
+        confirmed = data;
+        setMemoryCache(owner, data);
+        if (JSON.stringify(getLocalStorageCache(owner)) !== JSON.stringify(data)) setLocalStorageCache(owner, data);
       }
-    } finally {
-      setIsLoading(false);
-      setIsRefreshing(false);
-      globalFetchInProgress = false;
-      globalFetchPromise = null;
-      resolveFetch!();
-    }
-  // CRITICAL: Empty dependency array with refs for volatile values
-  }, []); 
+    }).catch(() => {
+      if (version === changed && !confirmed && listeners.size) throw new Error('Settings unavailable');
+    }).finally(() => {
+      if (reading === task) {
+        reading = null;
+        publish();
+      }
+    });
+    reading = task;
+    publish();
+    return task;
+  }
 
-  // Only fetch when user ID changes - use ref to prevent re-fetch loops
+  function save(patch: Patch, complete: (saved: boolean) => void) {
+    changed++;
+    pending.push(patch);
+    publish();
+    writes = writes.then(async () => {
+      let saved = false;
+      try {
+        const res = await apiFetch('/api/settings', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', 'X-Settings-Owner': owner },
+          body: JSON.stringify(patch),
+        });
+        if (!res.ok) throw new Error('Save failed');
+        const data = await res.json();
+
+        accept(data);
+        saved = true;
+        window.dispatchEvent(new CustomEvent('progress-companion:settings-saved', { detail: data }));
+      } catch {
+        // Remove only this patch. Later edits remain visible.
+      } finally {
+        pending.shift();
+        publish();
+        if (!pending.length && remoteChange && listeners.size) {
+          remoteChange = false;
+          void refresh(true).catch(() => {});
+        }
+        if (!pending.length && !listeners.size) stores.delete(owner);
+        complete(saved);
+      }
+    });
+    return writes;
+  }
+
+  function receive(data: UserSettings) {
+    changed++;
+    confirmed = data;
+    setMemoryCache(owner, data);
+    publish();
+  }
+
+  const store = { listeners, refresh, save, publish, receive, busy: () => pending.length > 0 };
+  return store;
+}
+
+const stores = new Map<string, ReturnType<typeof createStore>>();
+
+export function useSettings() {
+  const { user } = useSupabaseAuth();
+  const owner = user?.id;
+  const { toast } = useToast();
+  const toastRef = useRef(toast);
+  const current = useRef<ReturnType<typeof createStore> | null>(null);
+  const [view, setView] = useState<View>({ settings: null, loading: false, refreshing: false });
+  const settings = owner && view.settings?.user_id === owner ? view.settings : null;
+
+  useEffect(() => { toastRef.current = toast; }, [toast]);
   useEffect(() => {
-    if (user?.id && user.id !== lastUserIdRef.current) {
-      fetchSettings();
+    if (!owner) {
+      setView({ settings: null, loading: false, refreshing: false });
+      return;
     }
-  // CRITICAL: Don't include fetchSettings in deps - it's stable via empty deps
-  }, [user?.id]);
+    const store = stores.get(owner) ?? createStore(owner);
+    stores.set(owner, store);
+    current.current = store;
+    store.listeners.add(setView);
+    store.publish();
+    void store.refresh().catch(() => {
+      if (current.current === store) toastRef.current({ title: 'Error loading settings', variant: 'destructive' });
+    });
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== LOCAL_STORAGE_KEY || !event.newValue) return;
+      try {
+        const next: CachedSettings = JSON.parse(event.newValue);
+        if (next.userId !== owner || next.settings.user_id !== owner) return;
+        if (store.busy()) {
+          void store.refresh();
+          return;
+        }
+        // Read the authoritative response without writing it back across tabs.
+        store.receive(next.settings);
+      } catch { /* Ignore malformed storage entries. */ }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      current.current = null;
+      window.removeEventListener('storage', onStorage);
+      store.listeners.delete(setView);
+      if (!store.listeners.size && !store.busy()) stores.delete(owner);
+    };
+  }, [owner]);
 
-  const updateSettings = useCallback(async (updates: Partial<UserSettings>) => {
-    if (!user?.id) return;
-    
-    // Get current settings or use defaults
-    const currentSettings = settings || DEFAULT_SETTINGS;
-    
-    try {
-      // Optimistic update
-      const optimisticSettings = { ...currentSettings, ...updates };
-      setSettings(optimisticSettings as any);
-      setMemoryCache(user.id, optimisticSettings as UserSettings);
+  const updateSettings = useCallback(async (updates: Patch, onSaved?: () => void) => {
+    const store = current.current;
+    if (!owner || !store || stores.get(owner) !== store) return;
+    const patch = changedSettings(settings ?? DEFAULT_SETTINGS, updates);
+    if (!Object.keys(patch).length) return;
+    await store.save(patch, saved => {
+      if (current.current !== store) return;
+      if (saved) {
+        onSaved?.();
+        toastRef.current({ title: 'Settings saved' });
+      } else {
+        toastRef.current({ title: 'Error saving settings', description: 'Could not save your changes. Please try again.', variant: 'destructive' });
+      }
+    });
+  }, [owner, settings]);
 
-      const res = await apiFetch('/api/settings', {
-        method: 'PUT',
-        body: JSON.stringify(updates)
-      });
-      
-      if (!res.ok) throw new Error('Failed to save settings');
-      
-      const newSettings = await res.json();
-      setSettings(newSettings);
-      setMemoryCache(user.id, newSettings);
-      setLocalStorageCache(user.id, newSettings);
-      
-      toast({
-        title: "Settings saved",
-      });
-    } catch (error) {
-      toast({
-        title: "Error saving settings",
-        description: "Could not save your changes. Please try again.",
-        variant: "destructive"
-      });
-      // Revert by re-fetching
-      fetchSettings(true);
+  const refresh = useCallback(async () => {
+    try { await current.current?.refresh(true); } catch {
+      toastRef.current({ title: 'Error loading settings', variant: 'destructive' });
     }
-  }, [user?.id, settings, toast, fetchSettings]);
-
-  return {
-    settings,
-    isLoading,
-    isRefreshing,
-    updateSettings,
-    refresh: () => fetchSettings(true)
-  };
+  }, []);
+  return { settings, isLoading: view.loading, isRefreshing: view.refreshing, updateSettings, refresh };
 }

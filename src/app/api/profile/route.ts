@@ -1011,9 +1011,9 @@ function buildResponse(
       setupCompleted: settings?.setup_completed ?? false,
       setupSkipped: settings?.setup_skipped ?? false,
       theme: settings?.theme ?? 'system',
-      notificationsEnabled: settings?.notifications_enabled ?? true,
+      notificationsEnabled: (settings?.notifications as { push_enabled?: boolean } | null)?.push_enabled ?? settings?.notifications_enabled ?? true,
       emailNotifications: settings?.email_notifications ?? true,
-      pushNotifications: settings?.push_notifications ?? true,
+      pushNotifications: (settings?.notifications as { push_daily_summary?: boolean } | null)?.push_daily_summary ?? settings?.push_notifications ?? true,
       language: settings?.language ?? 'en',
       units: settings?.units ?? 'metric',
       customCalorieTarget: Number((settings as any)?.map_storage?.custom_calorie_target ?? NaN) > 0

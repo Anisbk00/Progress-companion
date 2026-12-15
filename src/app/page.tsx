@@ -104,7 +104,7 @@ const SplashScreen = dynamic(
   () => import("@/components/splash-screen").then(m => ({ default: m.SplashScreen })),
   { ssr: false }
 );
-import { useApp, type TodayWorkoutSummary, type FoodLogEntry, calculateStreak, toFiniteNumber } from "@/contexts/app-context";
+import { useApp, type TodayWorkoutSummary, type FoodLogEntry, toFiniteNumber } from "@/contexts/app-context";
 import { format } from "date-fns";
 
 import { cn } from "@/lib/utils";
@@ -333,7 +333,7 @@ try {
 // ═══════════════════════════════════════════════════════════════
 
 function ProgressCompanionHome() {
-  const { isAuthenticated, isLoading: authLoading } = useSupabaseAuth();
+  const { isAuthenticated, isLoading: authLoading, user: authAccount } = useSupabaseAuth();
   const { t } = useLocale();
   const [mounted, setMounted] = useState(false);
 
@@ -594,71 +594,30 @@ function ProgressCompanionHome() {
   // This prevents tab focus refresh from triggering while context is still syncing
   const isRefreshInProgressRef = useRef(false);
   
-  // Cross-tab synchronization using BroadcastChannel
-  // PERF-FIX: Use a single shared channel ref for both sending and receiving
-  // to avoid creating new channels on every broadcast call
   const activeTabRef = useRef(activeTab);
-  const broadcastChannelRef = useRef<BroadcastChannel | null>(null);
-  
+  const refreshPending = useRef(false);
   useEffect(() => { activeTabRef.current = activeTab; }, [activeTab]);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    
-    // Create single shared channel for both send and receive
-    const channel = new BroadcastChannel('progress-companion-sync');
-    broadcastChannelRef.current = channel;
-    
-    // Listen for messages from other tabs
-    channel.onmessage = (event) => {
-      const { type, payload } = event.data;
-      
-      switch (type) {
-        case 'TAB_CHANGE':
-          // Another tab changed to a different tab - sync our tab state
-          // BUG-H002 FIX: Read from ref, not stale closure
-          if (payload?.tab && payload.tab !== activeTabRef.current) {
-            setActiveTab(payload.tab);
-          }
-          break;
-        case 'DATA_REFRESH':
-          // Another tab triggered a data refresh - refresh our data too
-          if (!isRefreshInProgressRef.current) {
-            handleRefreshRef.current();
-          }
-          break;
-        case 'FOOD_LOGGED':
-        case 'WORKOUT_LOGGED':
-        case 'GOAL_CHANGED':
-          // Data was modified in another tab - trigger a refresh
-          if (!isRefreshInProgressRef.current) {
-            handleRefreshRef.current();
-          }
-          break;
+    if (!authAccount?.id || typeof BroadcastChannel === 'undefined') return;
+    let channel: BroadcastChannel;
+    try { channel = new BroadcastChannel('progress-companion-sync'); } catch { return; }
+    channel.onmessage = event => {
+      const { type, payload, userId } = event.data ?? {};
+      if (userId && userId !== authAccount.id) return;
+      if (type === 'TAB_CHANGE' && payload?.tab && payload.tab !== activeTabRef.current) {
+        setActiveTab(payload.tab);
+      }
+      if (['DATA_REFRESH', 'FOOD_LOGGED', 'WORKOUT_LOGGED', 'GOAL_CHANGED'].includes(type)) {
+        if (isRefreshInProgressRef.current) refreshPending.current = true;
+        else void handleRefreshRef.current();
       }
     };
-    
     return () => {
+      refreshPending.current = false;
       channel.close();
-      broadcastChannelRef.current = null;
     };
-  // BUG-H002 FIX: Empty dep array — activeTab read via ref, handleRefresh is stable
-   
-  }, []);
-  
-  // Broadcast tab changes to other tabs using shared channel
-  const broadcastTabChange = useCallback((tab: string) => {
-    if (typeof window === 'undefined') return;
-    
-    // Use shared channel if available, otherwise create temp channel
-    const channel = broadcastChannelRef.current ?? new BroadcastChannel('progress-companion-sync');
-    channel.postMessage({ type: 'TAB_CHANGE', payload: { tab } });
-    
-    // Only close if we created a temp channel (shouldn't happen in normal use)
-    if (!broadcastChannelRef.current) {
-      channel.close();
-    }
-  }, []);
+  }, [authAccount?.id]);
 
   // Listen for same-tab navigation from notification clicks
   // The notification provider dispatches a custom DOM event because
@@ -692,8 +651,9 @@ function ProgressCompanionHome() {
     targetsLoading,
     nutrition,
     nutritionLoading,
-    refetchNutrition,
-    foodLogEntries,
+    refetchNutrition, refetchUser, refetchTargets, refetchMeasurements,
+    refetchHydration, refetchSteps, refetchAnalytics, refetchHomeInsights,
+    foodLogEntries, selectedFoodDate, goToToday,
     foodLogLoading,
     refetchFoodLog,
     latestWeight,
@@ -757,9 +717,16 @@ function ProgressCompanionHome() {
     return () => clearInterval(interval);
   }, []);
   
-  // Use centralized streak calculation from context (eliminates duplicate logic)
-  const userStreak = useMemo(() => calculateStreak(foodLogEntries), [foodLogEntries]);
-  
+  // The food diary may be showing a previous day when returning Home.
+  const homeDate = format(currentTimestamp, 'yyyy-MM-dd');
+  useEffect(() => {
+    if (activeTab === 'home' && selectedFoodDate !== homeDate) goToToday();
+  }, [activeTab, selectedFoodDate, homeDate, goToToday]);
+
+  // The diary contains only one day. The profile includes food and workout history.
+  const userStreak = Math.max(user?.streak ?? 0,
+    selectedFoodDate === homeDate && foodLogEntries.length ? 1 : 0);
+
   // REMOVED: dataVersion watcher was causing excessive refetches
   // The context already handles data synchronization through its own effects
   // Cross-component updates are handled by the context's refreshAll mechanism
@@ -1053,7 +1020,7 @@ function ProgressCompanionHome() {
   
   // Pull to refresh with proper error handling and state recovery
   // Uses ref-based lock to prevent race conditions with tab focus refresh
-  const handleRefresh = useCallback(async () => {
+  const handleRefresh = useCallback(async (includeInsights = true): Promise<void> => {
     // Check ref-based lock first (prevents race with tab focus)
     if (isRefreshInProgressRef.current) return;
     
@@ -1065,8 +1032,9 @@ function ProgressCompanionHome() {
     try {
       // Use Promise.allSettled to ensure all requests complete even if some fail
       const results = await Promise.allSettled([
-        refetchNutrition(),
-        refetchWorkouts(),
+        refetchUser(), refetchTargets(), refetchNutrition(), refetchFoodLog(),
+        refetchWorkouts(), refetchMeasurements(), refetchHydration(), refetchSteps(),
+        refetchAnalytics(), ...(includeInsights ? [refetchHomeInsights()] : []),
       ]);
       
       // Check for any failures
@@ -1091,8 +1059,13 @@ function ProgressCompanionHome() {
       // Always clear both loading state and ref lock
       setIsRefreshing(false);
       isRefreshInProgressRef.current = false;
+      if (refreshPending.current) {
+        refreshPending.current = false;
+        void handleRefreshRef.current();
+      }
     }
-  }, [refetchNutrition, refetchWorkouts]);
+  }, [refetchUser, refetchTargets, refetchNutrition, refetchFoodLog, refetchWorkouts,
+    refetchMeasurements, refetchHydration, refetchSteps, refetchAnalytics, refetchHomeInsights]);
 
   // Keep handleRefreshRef in sync so BroadcastChannel handler always calls latest version
   const handleRefreshRef = useRef(handleRefresh);
@@ -1113,7 +1086,7 @@ function ProgressCompanionHome() {
       if (now - lastTabFocusRefreshRef.current < 30000) return;
       lastTabFocusRefreshRef.current = now;
       
-      handleRefresh();
+      void handleRefresh(false);
     }, [isAuthenticated, handleRefresh]),
     [isAuthenticated, handleRefresh],
     { throttleMs: 30000 } // Minimum 30 seconds between tab focus refreshes
@@ -1400,7 +1373,7 @@ function ProgressCompanionHome() {
                 />
                 
                 {/* ═══ TODAY'S TIMELINE (Today's Fuel) ═══ */}
-                <TodayTimeline
+                {selectedFoodDate === homeDate ? <TodayTimeline
                   entries={foodLogEntries}
                   nutrition={nutrition}
                   onAddFood={() => setActiveTab('foods')}
@@ -1411,7 +1384,7 @@ function ProgressCompanionHome() {
                       ? 'custom'
                       : 'auto'
                   }
-                />
+                /> : <div className="h-40 animate-pulse rounded-3xl bg-muted" aria-busy="true" />}
                 
                 {/* ═══ BODY INTELLIGENCE CARD ═══ */}
                 <BodyIntelligenceCard

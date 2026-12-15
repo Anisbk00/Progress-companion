@@ -9,7 +9,6 @@ import { Button } from "@/components/ui/button";
 import { Settings, Shield, Bell, User, Loader2, Globe, Check, RefreshCw, AlertTriangle } from "lucide-react";
 import { LogOut, Trash2 } from "lucide-react";
 import { useLocale } from "@/lib/i18n";
-import { useApp } from "@/contexts/app-context";
 import type { Locale } from "@/lib/i18n/translations";
 import { markLocaleExplicitlySet, writeCachedLocale } from "@/lib/i18n/detect-locale";
 import { Switch } from "@/components/ui/switch";
@@ -32,7 +31,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { useBiometricAuth } from "@/hooks/use-biometric-auth";
-import { useNotificationSync } from "@/hooks/use-notification-sync";
+
 
 // Sub-components
 import { AppearanceSettings } from "./AppearanceSettings";
@@ -45,10 +44,8 @@ export function SettingsPage() {
   const [isSigningOut, setIsSigningOut] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const { t } = useLocale();
-  const { setUserSettings } = useApp();
 
-  // Sync notification settings to notification_preferences table
-  useNotificationSync();
+  // The settings endpoint synchronizes notification preferences after validation.
   
   // Biometric auth
   const { isSupported: biometricSupported, isEnabled: biometricEnabled, enable: enableBiometric, disable: disableBiometric } = useBiometricAuth();
@@ -59,21 +56,13 @@ export function SettingsPage() {
   const [deletePassword, setDeletePassword] = useState("");
   const [deleteConfirmPhrase, setDeleteConfirmPhrase] = useState("");
 
-  // Language change — optimistic update so the UI switches instantly
   const handleLanguageChange = async (lang: Locale) => {
-    // Mark that the user explicitly chose this language
-    // This prevents auto-detection from overriding it in the future
-    markLocaleExplicitlySet();
-    // Write to locale cache for next cold start (no EN→FR flash)
-    writeCachedLocale(lang);
-    // 1. Optimistically update AppContext so LocaleBridge re-renders immediately
-    //    Always set the language, even if userSettings hasn't loaded yet (null).
-    //    Returning null would silently drop the change and require a second click.
-    setUserSettings(prev => ({ ...(prev ?? {}), language: lang }) as any);
-    // 2. Persist to Supabase via settings API
-    await updateSettings({ language: lang as any });
+    await updateSettings({ language: lang as UserSettings['language'] }, () => {
+      markLocaleExplicitlySet();
+      writeCachedLocale(lang);
+    });
   };
-  
+
   // Handle biometric toggle
   const handleBiometricToggle = async (enabled: boolean) => {
     setBiometricLoading(true);
@@ -165,13 +154,9 @@ export function SettingsPage() {
            <AppearanceSettings 
              settings={safeSettings}
              updateSettings={(updates) => {
-               // Update AppContext for immediate sync
-               if (updates.theme) {
-                 setUserSettings(prev => prev ? { ...prev, theme: updates.theme } : null as any);
-                 setTheme(updates.theme);
-               }
-               // Persist to Supabase
-               updateSettings(updates);
+               void updateSettings(updates, () => {
+                 if (updates.theme) setTheme(updates.theme);
+               });
              }}
              isThemePreview={false} 
              setThemePreview={() => {}}

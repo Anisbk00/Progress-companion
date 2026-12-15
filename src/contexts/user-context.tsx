@@ -109,6 +109,29 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
   // User State
   const [user, setUser] = useState<UserProfile | null>(null);
   const [userSettings, setUserSettings] = useState<UserSettings | null>(null);
+  useEffect(() => {
+    if (!authUser?.id) return;
+    const apply = (data: { user_id?: string; theme?: string; language?: string; units?: { weight?: string } }) => {
+      if (data?.user_id !== authUser.id) return;
+      const { theme, language } = data;
+      if (theme !== 'dark' && theme !== 'light' && theme !== 'gymbro' && theme !== 'gymgirl') return;
+      if (language !== 'en' && language !== 'fr') return;
+      setUserSettings(prev => prev ? { ...prev, theme, language,
+        units: data.units?.weight === 'lbs' ? 'imperial' : 'metric' } : prev);
+    };
+    const saved = (event: Event) => apply((event as CustomEvent).detail);
+    const storage = (event: StorageEvent) => {
+      if (event.key !== 'progress-companion-settings-cache' || !event.newValue) return;
+      try { apply(JSON.parse(event.newValue).settings); } catch { /* Invalid cache entry */ }
+    };
+    window.addEventListener('progress-companion:settings-saved', saved);
+    window.addEventListener('storage', storage);
+    return () => {
+      window.removeEventListener('progress-companion:settings-saved', saved);
+      window.removeEventListener('storage', storage);
+    };
+  }, [authUser?.id]);
+
   const [userProfile, setUserProfile] = useState<UserProfileDetails | null>(null);
   const [userLoading, setUserLoading] = useState(true);
   const [userError, setUserError] = useState<string | null>(null);
@@ -151,7 +174,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!isAuthenticated || !authUser?.id) return;
     setUser(prev => {
-      if (prev?.id === authUser.id && prev.name !== 'User') return prev;
+      if (prev && prev.id === authUser.id && prev.name !== 'User') return prev;
       const name =
         authProfile?.name ||
         authUser.user_metadata?.name ||
@@ -216,9 +239,18 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
   const [supplementCatalog, setSupplementCatalog] = useState<any[]>([]);
   const [supplementCatalogLoading, setSupplementCatalogLoading] = useState(true);
 
+  const profileRead = useRef(0);
+  const insightRead = useRef(0);
   // Track if mounted
   const isMounted = useRef(true);
-  useEffect(() => { return () => { isMounted.current = false; }; }, []);
+  useEffect(() => {
+    isMounted.current = true;
+    return () => {
+      isMounted.current = false;
+      profileRead.current++;
+      insightRead.current++;
+    };
+  }, []);
 
   // Store volatile deps in refs
   const userIdRef = useRef(user?.id);
@@ -232,9 +264,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
   const authMetaAvatarRef = useRef(authUser?.user_metadata?.avatar_url as string | undefined);
   useEffect(() => { authMetaAvatarRef.current = authUser?.user_metadata?.avatar_url as string | undefined; }, [authUser?.user_metadata?.avatar_url]);
 
-  // Circuit breaker
-  const profileFailCountRef = useRef(0);
-  const PROFILE_FAIL_LIMIT = 2;
+
 
   // ═══════════════════════════════════════════════════════════════
   // Stop loading for unauthenticated users
@@ -314,22 +344,14 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
       setUserLoading(false);
       return;
     }
-    if (profileFailCountRef.current >= PROFILE_FAIL_LIMIT) return;
+    const owner = userIdRef.current;
+    const read = ++profileRead.current;
     if (showLoading) setUserLoading(true);
-
     try {
-      const response = await apiFetch('/api/profile', { credentials: 'include' });
-      if (!response.ok) {
-        if (response.status === 401) {
-          profileFailCountRef.current += 1;
-          return;
-        }
-        return;
-      }
-      profileFailCountRef.current = 0;
+      const response = await apiFetch('/api/profile', { credentials: 'include', cache: 'no-store' });
+      if (!response.ok) return;
       const data = await response.json();
-
-      if (isMounted.current) {
+      if (isMounted.current && read === profileRead.current && data.user?.id === owner) {
         if (data.user) {
           setUser(prev => ({
             ...prev!,
@@ -338,9 +360,9 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
             name: data.user.name || authNameRef.current || authMetaNameRef.current || authEmailRef.current?.split('@')[0] || prev?.name || 'User',
             avatarUrl: data.user.avatarUrl || prev?.avatarUrl || authMetaAvatarRef.current || null,
             coachingTone: data.user.coachingTone || 'motivational',
-            streak: 0,
-            level: 1,
-            consistency: 0,
+            streak: data.stats?.currentStreak ?? 0,
+            level: data.user.level ?? 1,
+            consistency: data.stats?.consistencyScore ?? 0,
             trend: (prev?.trend ?? 'neutral') as 'positive' | 'neutral' | 'negative',
             weeklyData: prev?.weeklyData ?? [],
             version: data.user.version || 1,
@@ -375,7 +397,8 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
           setUserSettings({
             theme: themeToApply as 'light' | 'dark' | 'gymbro' | 'gymgirl',
             notificationsEnabled: data.settings.notificationsEnabled ?? true,
-            units: (data.settings.units as 'metric' | 'imperial') || 'metric',
+            units: data.settings.units === 'imperial' || data.settings.units?.weight === 'lbs'
+              ? 'imperial' : 'metric',
             language: languageToApply,
             customCalorieTarget: Number(data.settings.customCalorieTarget ?? NaN) > 0
               ? Math.round(Number(data.settings.customCalorieTarget))
@@ -409,10 +432,11 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
       }
     } catch (err) {
       if (isMounted.current) {
+        if (read !== profileRead.current) return;
         setUserError(err instanceof Error ? err.message : 'Failed to fetch user');
       }
     } finally {
-      if (isMounted.current) setUserLoading(false);
+      if (isMounted.current && read === profileRead.current) setUserLoading(false);
     }
   }, []); // Stable — volatile values read from refs
 
@@ -476,14 +500,16 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
       setHomeInsightsLoading(false);
       return;
     }
+    const cacheKey = 'home-insights-cache:' + userIdRef.current;
+    const read = ++insightRead.current;
     try {
       setHomeInsightsLoading(true);
       try {
-        const cached = sessionStorage.getItem('home-insights-cache');
+        const cached = sessionStorage.getItem(cacheKey);
         if (cached) {
           const parsed = JSON.parse(cached);
           if (parsed.ts && Date.now() - parsed.ts < 5 * 60 * 1000) {
-            if (isMounted.current) {
+            if (isMounted.current && read === insightRead.current) {
               setHomeInsights({
                 bodyIntelligenceInsight: parsed.bodyIntelligenceInsight || '',
                 source: parsed.source || 'rule',
@@ -500,7 +526,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
       });
       if (!res.ok) return;
       const data = await res.json();
-      if (isMounted.current) {
+      if (isMounted.current && read === insightRead.current) {
         setHomeInsights({
           bodyIntelligenceInsight: data.bodyIntelligenceInsight || '',
           source: data.source || 'rule',
@@ -508,13 +534,13 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
           insights: data.insights || [],
         });
         try {
-          sessionStorage.setItem('home-insights-cache', JSON.stringify({ ...data, ts: Date.now() }));
+          sessionStorage.setItem(cacheKey, JSON.stringify({ ...data, ts: Date.now() }));
         } catch {}
       }
     } catch {
       // Silently fail
     } finally {
-      if (isMounted.current) setHomeInsightsLoading(false);
+      if (isMounted.current && read === insightRead.current) setHomeInsightsLoading(false);
     }
   }, []);
 
@@ -678,7 +704,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
       setUserFoodsLoading(false);
       setProgressPhotosLoading(false);
       setSupplementCatalogLoading(false);
-      profileFailCountRef.current = 0;
+      profileRead.current++;
     }
   }, [isAuthenticated, authLoading]);
 

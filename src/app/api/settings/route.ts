@@ -35,12 +35,12 @@ function dbToUser(db: any): UserSettings {
     ...db, // Spread DB fields first (e.g. user_id, timestamps)
     // Overwrite with nested structures
     theme: normalizeTheme(db.theme),
-    units: db.units || {
+    units: db.units && typeof db.units === 'object' ? { ...DEFAULT_SETTINGS.units, ...db.units } : {
       weight: db.units === 'imperial' ? 'lbs' : 'kg',
       distance: db.units === 'imperial' ? 'miles' : 'km',
       time: '24h',
       first_day_of_week: 'mon',
-      ...(DEFAULT_SETTINGS.units || {})
+
     },
     notifications: {
       ...DEFAULT_SETTINGS.notifications,
@@ -78,13 +78,13 @@ function userToDb(updates: Partial<UserSettings>): any {
   if (updates.security) db.security = updates.security;
   if (updates.accessibility) db.accessibility = updates.accessibility;
 
-  // Language — validated against allowed values; updates last_locale_applied_at
+  // Language
   if (updates.language) {
     const allowed = ['en', 'fr'];
     if (allowed.includes(updates.language)) {
       db.language = updates.language;
       db.preferred_language = updates.language;
-      db.last_locale_applied_at = new Date().toISOString();
+
     }
   }
 
@@ -97,19 +97,12 @@ function userToDb(updates: Partial<UserSettings>): any {
     // Save the entire notifications object to the JSONB column
     db.notifications = updates.notifications;
     
-    // Also update legacy columns for backwards compatibility
-    if (updates.notifications.push_enabled !== undefined) db.notifications_enabled = updates.notifications.push_enabled;
-    if (updates.notifications.email_digest !== undefined) db.email_notifications = updates.notifications.email_digest !== 'none';
-    if (updates.notifications.push_daily_summary !== undefined) db.push_notifications = updates.notifications.push_daily_summary;
   }
   
   if (updates.privacy) {
     // Save the entire privacy object to the JSONB column
     db.privacy = updates.privacy;
     
-    // Also update legacy columns for backwards compatibility
-    if (updates.privacy.iron_coach_opt_in !== undefined) db.iron_coach_opt_in = updates.privacy.iron_coach_opt_in;
-    if (updates.privacy.data_retention_months !== undefined) db.chat_retention_days = updates.privacy.data_retention_months;
   }
   
   return db;
@@ -182,6 +175,10 @@ export async function PUT(request: NextRequest) {
 
   try {
     const { supabase, user } = await getSupabaseUser();
+    const owner = request.headers.get('x-settings-owner');
+    if (owner && owner !== user.id) {
+      return NextResponse.json({ error: 'Session changed' }, { status: 409 });
+    }
     let body: any
     try {
       body = await request.json()
@@ -215,11 +212,20 @@ export async function PUT(request: NextRequest) {
     const versionHeader = request.headers.get('if-match') || request.headers.get('x-resource-version')
 
     // Check if settings exist (also select map_storage for customWaterTarget merge)
-    const { data: existing } = await supabase
+    const { data: existing, error: readError } = await supabase
       .from('user_settings')
-      .select('user_id, updated_at, map_storage')
+      .select('*')
       .eq('user_id', user.id)
-      .single();
+      .maybeSingle();
+    if (readError) throw readError;
+
+    // A switch changes one preference. Preserve the rest of its JSON section.
+    for (const key of ['notifications', 'privacy', 'units', 'map_storage', 'security', 'accessibility', 'theme_accent']) {
+      const previous = (existing as Record<string, unknown> | null)?.[key];
+      if (dbUpdates[key] && previous && typeof previous === 'object' && !Array.isArray(previous)) {
+        dbUpdates[key] = { ...previous, ...dbUpdates[key] };
+      }
+    }
 
     // Merge customWaterTarget into map_storage
     if (customWaterTargetToStore !== undefined) {
@@ -353,7 +359,7 @@ export async function PUT(request: NextRequest) {
           .upsert(notifPrefs, { onConflict: 'user_id' });
         
         if (notifError) {
-          // Non-blocking - don't fail the request
+          return NextResponse.json({ error: 'Could not sync notifications' }, { status: 503 });
         }
       }
     }

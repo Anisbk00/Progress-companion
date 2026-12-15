@@ -100,6 +100,8 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
   
   // Track if we're in the middle of a sign-in attempt to prevent SIGNED_OUT from clearing errors
   // Using timestamp approach for more reliable protection
+  const authEpoch = useRef(0)
+  const logoutEpoch = useRef(0)
   const lastSignInAttemptRef = useRef(0)
   const SIGN_IN_COOLDOWN = 3000 // 3 seconds cooldown after sign-in attempt
   
@@ -138,7 +140,7 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
           // Profile might not exist yet - try to create it
           if (error.code === 'PGRST116') {
             const { data: { user } } = await supabase!.auth.getUser();
-            if (user) {
+            if (user?.id === userId) {
               // Use RPC or raw insert to bypass strict typing
               const profileData = {
                 id: user.id,
@@ -185,22 +187,19 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
         return { deleted: true }
       }
       
-      if (!response.ok) {
-        // P0 FIX: 401 means session is invalid - should trigger sign out
-        if (response.status === 401) {
-          return { deleted: true }
-        }
-        return null
-      }
+      // Supabase owns token refresh. A transient 401 is not evidence of deletion.
+      if (!response.ok) return null
       const data = await response.json()
-      
-      // P0 FIX: Check for deleted account flag in response
-      if (data.code === 'ACCOUNT_DELETED' || data.deleted) {
-        return { deleted: true }
-      }
-      
-      // The profile object returned by /api/profile matches the Profile shape
-      return data.profile ?? null
+      if (data.code === 'ACCOUNT_DELETED' || data.deleted === true) return { deleted: true }
+      const account = data.user
+      if (account?.id !== userId) return null
+      return {
+        id: userId, email: account.email, name: account.name,
+        avatar_url: account.avatarUrl, timezone: account.timezone,
+        locale: data.settings?.language ?? 'en', coaching_tone: account.coachingTone,
+        privacy_mode: account.privacyMode, version: account.version,
+        created_at: account.createdAt, updated_at: account.updatedAt,
+      } as Profile
     } catch (err) {
       if (isLockError(err)) return null
       // Handle timeout specifically
@@ -261,6 +260,8 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
     const MAX_RETRIES = 3
     let safetyTimeout: ReturnType<typeof setTimeout> | null = null
 
+    const initialEpoch = authEpoch.current
+    const initializing = () => mounted && initialEpoch === authEpoch.current
     async function initializeAuth() {
       // Production authentication flow
       
@@ -273,7 +274,7 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
         // Get session without timeout - let it take as long as needed
         const { data: { session }, error } = await supabase!.auth.getSession()
 
-        if (!mounted) return
+        if (!initializing()) return
 
         // Handle the Supabase lock error - this is a known React Strict Mode issue
         // The error "Lock broken by another request with the 'steal' option" happens
@@ -283,7 +284,7 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
             retryCount++
             // Wait a bit and retry
             await new Promise(resolve => setTimeout(resolve, 500))
-            if (mounted) {
+            if (initializing()) {
               initializeAuth()
             }
             return
@@ -320,7 +321,7 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
           }
           
           const profileResult = await fetchProfile(session.user.id)
-          if (!mounted) return
+          if (!initializing()) return
           
           // P0 FIX: Handle deleted user - sign out immediately
           if (profileResult && 'deleted' in profileResult && profileResult.deleted) {
@@ -356,13 +357,13 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
           }))
         }
       } catch (error) {
-        if (!mounted) return
+        if (!initializing()) return
         
         // Check if this is a lock/abort error
         if (isLockError(error) && retryCount < MAX_RETRIES) {
           retryCount++
           await new Promise(resolve => setTimeout(resolve, 500))
-          if (mounted) {
+          if (initializing()) {
             initializeAuth()
           }
           return
@@ -403,6 +404,8 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
     const authSession = session as Session | null
 
     if (event === 'SIGNED_IN' && authSession?.user) {
+      const epoch = ++authEpoch.current
+      const current = () => mounted && epoch === authEpoch.current
       try {
         // Set authenticated state immediately so the UI can transition.
         // Skip if already authenticated with the SAME user — initializeAuth()
@@ -410,14 +413,15 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
         // here clears the profile via spread (...prev keeps it, but the
         // re-render triggers cascading context updates that cause the splash
         // screen to visually "reload").
-        if (mounted) {
+        if (current()) {
           setState(prev => {
             // Already authenticated as this user — skip redundant update
             if (prev.isAuthenticated && prev.user?.id === authSession.user.id && prev.profile) {
-              return prev // no-op — preserves existing profile
+              return { ...prev, session: authSession, user: authSession.user }
             }
             return {
               ...prev,
+              profile: prev.user?.id === authSession.user.id ? prev.profile : null,
               user: authSession.user,
               session: authSession,
               isLoading: false,
@@ -428,9 +432,9 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
         }
         // Small delay to let session cookies propagate before server call
         await new Promise(r => setTimeout(r, 300))
-        if (!mounted) return
+        if (!current()) return
         const profileResult = await fetchProfile(authSession.user.id)
-        if (!mounted) return
+        if (!current()) return
         
         // P0 FIX: Handle deleted user - sign out immediately
         if (profileResult && 'deleted' in profileResult && profileResult.deleted) {
@@ -452,7 +456,7 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
         
         const profile = profileResult as Profile | null
         if (profile) {
-          setState(prev => ({ ...prev, profile }))
+          setState(prev => prev.user?.id === authSession.user.id ? { ...prev, profile } : prev)
         }
       } catch (err) {
         // Handle lock errors gracefully - don't log them
@@ -461,7 +465,7 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
         }
         
         // Still set the user as authenticated even if profile fetch fails
-        if (mounted) {
+        if (current()) {
           setState({
             user: authSession.user,
             profile: null,
@@ -473,6 +477,8 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
         }
       }
     } else if (event === 'SIGNED_OUT') {
+      authEpoch.current++
+      logoutEpoch.current++
       // Don't clear state if we recently attempted a sign-in
       // This prevents the SIGNED_OUT event from clearing error state after failed login
       const timeSinceSignInAttempt = Date.now() - lastSignInAttemptRef.current
@@ -493,13 +499,13 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
           profile: null,
           session: null,
           isAuthenticated: false,
-          // Don't clear error or isLoading - those are managed by signIn/signUp functions
+          isLoading: false,
         }))
       }
     } else if (event === 'TOKEN_REFRESHED') {
       // Handle token refresh result
       if (authSession?.user) {
-        setState(prev => ({
+        setState(prev => prev.user?.id !== authSession.user.id ? prev : ({
           ...prev,
           session: authSession,
           user: authSession.user,
@@ -510,8 +516,11 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
         // Only retry if still mounted to prevent state updates on unmounted components
         if (!mounted) return
 
+        const epoch = ++authEpoch.current
+        logoutEpoch.current++
         // Clear offline cache to prevent stale offline login after token expiry
         try { await clearCachedAuth() } catch { /* ignore */ }
+        if (!mounted || epoch !== authEpoch.current) return
         setState(prev => ({
           ...prev,
           error: 'Your session has expired. Please sign in again.',
@@ -586,7 +595,8 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
         // with the name provided during sign-up, avoiding a polling loop.
         const profile = await fetchProfile(result.data.user.id)
         if (profile) {
-          setState((prev: any) => ({ ...prev, profile }))
+          setState(prev => profile && !('deleted' in profile) && prev.user?.id === profile.id
+            ? { ...prev, profile } : prev)
         }
       }
 
@@ -600,6 +610,7 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
 
   // ─── Sign In ───────────────────────────────────────────────────
   const signIn = useCallback(async (email: string, password: string) => {
+    const logoutAtStart = logoutEpoch.current
     // Record the time of sign-in attempt for SIGNED_OUT protection
     lastSignInAttemptRef.current = Date.now()
     
@@ -632,7 +643,11 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
       }
 
       if (result.data.user) {
+        if (logoutAtStart !== logoutEpoch.current) return { error: 'Sign-in cancelled' }
+        const epoch = authEpoch.current
         const profileResult = await fetchProfile(result.data.user.id)
+        if (logoutAtStart !== logoutEpoch.current) return { error: 'Sign-in cancelled' }
+        if (epoch !== authEpoch.current) return { error: null }
         
         // P0 FIX: Handle deleted user - sign out immediately
         if (profileResult && 'deleted' in profileResult && profileResult.deleted) {
@@ -664,6 +679,8 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
 
   // ─── Sign Out ───────────────────────────────────────────────────
   const signOut = useCallback(async () => {
+    authEpoch.current++
+    logoutEpoch.current++
     try {
       // Clear ALL local data first (P0 FIX for deleted users)
       await clearAllLocalData()
@@ -749,7 +766,8 @@ export function SupabaseAuthProvider({ children }: { children: React.ReactNode }
   const refreshProfile = useCallback(async () => {
     if (state.user) {
       const profile = await fetchProfile(state.user.id)
-      setState((prev: any) => ({ ...prev, profile }))
+      setState(prev => profile && !('deleted' in profile) && prev.user?.id === profile.id
+            ? { ...prev, profile } : prev)
     }
   }, [state.user, fetchProfile])
 
