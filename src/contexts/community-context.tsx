@@ -6,6 +6,7 @@ import { resolveAvatarUrl } from '@/lib/supabase/avatar';
 import { apiFetch } from '@/lib/mobile-api';
 import { contextRegistry, markActionTaken, incrementDataVersion } from './context-registry';
 import { toast } from '@/hooks/use-toast';
+import { mergeChat } from '@/lib/community/chat';
 import { useCommunityRealtime } from '@/hooks/use-community-realtime';
 import { syncManager } from '@/lib/unified-data-service/sync-manager';
 import type { TableName } from '@/lib/unified-data-service/types';
@@ -126,7 +127,9 @@ interface CommunityContextType {
 
   // Actions
   fetchCommunities: () => Promise<void>;
-  selectCommunity: (id: string) => Promise<void>;
+  fetchPrivacySettings: (communityId: string) => Promise<void>;
+  hasMoreMessages: boolean;
+  selectCommunity: (id: string | null) => Promise<void>;
   createCommunity: (data: CommunityCreateInput) => Promise<Community | null>;
   updateCommunity: (id: string, data: CommunityUpdateInput) => Promise<void>;
   deleteCommunity: (id: string) => Promise<void>;
@@ -253,7 +256,11 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
 
   // Pagination cursor for messages (oldest message timestamp)
   const messagesCursorRef = useRef<string | null>(null);
-  const hasMoreMessagesRef = useRef(true);
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
+  const paging = useRef(false);
+  const boardPeriod = useRef<'weekly' | 'monthly'>('weekly');
+  const requests = useRef(new Map<string, symbol>());
+  const selection = useRef(0);
 
   // Refs
   const userIdRef = useRef<string | null>(null);
@@ -266,10 +273,21 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
   }, [isAuthenticated, authUser?.id]);
 
   const isMounted = useRef(true);
-  useEffect(() => { return () => { isMounted.current = false; }; }, []);
+  useEffect(() => { isMounted.current = true; return () => { isMounted.current = false; }; }, []);
 
   const activeCommunityRef = useRef<CommunityWithMembership | null>(null);
-  useEffect(() => { activeCommunityRef.current = activeCommunity; }, [activeCommunity]);
+
+  // Invalidate a response on account change, re-entry or a newer request for the same data.
+  const beginRead = useCallback((key: string, room?: string) => {
+    const owner = userIdRef.current;
+    const generation = selection.current;
+    const token = Symbol();
+    if (room && room !== activeCommunityRef.current?.id) return () => false;
+    requests.current.set(key, token);
+    return () => isMounted.current && !!owner && userIdRef.current === owner &&
+      requests.current.get(key) === token && (!room ||
+        (generation === selection.current && activeCommunityRef.current?.id === room));
+  }, []);
 
   const boardStatsRef = useRef<BoardCommunityStats | null>(null);
   useEffect(() => { boardStatsRef.current = boardStats; }, [boardStats]);
@@ -282,21 +300,7 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
       // Normalize: extract sender profile from nested sender object or cache
       const normalized = normalizeMessage(message);
 
-      setMessages(prev => {
-        // Deduplicate by ID
-        if (prev.some(m => m.id === normalized.id)) return prev;
-        // Deduplicate self-sent messages: if sender is current user and content matches
-        // a recent message (within 5s), skip — this was already added via optimistic update
-        if (userIdRef.current && message.sender_id === userIdRef.current) {
-          const recent = prev.find(
-            m => m.sender_id === userIdRef.current &&
-              m.content === message.content &&
-              Math.abs(new Date(m.created_at).getTime() - new Date(message.created_at).getTime()) < 5000
-          );
-          if (recent) return prev;
-        }
-        return [...prev, normalized];
-      });
+      setMessages(prev => mergeChat(message.community_id, [...prev, normalized]));
 
       // If still missing sender info (realtime payload has no sender object),
       // fetch the profile and update the message
@@ -328,11 +332,14 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
 
   // Internal refresh for realtime-triggered updates (doesn't set loading)
   const refreshRankingsInternal = useCallback(async (communityId: string) => {
+    if (activeCommunityRef.current?.id !== communityId) return;
+    if (requests.current.has('boardPending')) return;
+    const current = beginRead('board', communityId);
     try {
-      const response = await apiFetch(`/api/communities/${communityId}/board`);
+      const response = await apiFetch(`/api/communities/${communityId}/board?period=${boardPeriod.current}`);
       if (!response.ok) return;
       const data = await response.json();
-      if (isMounted.current) {
+      if (current()) {
         if (data.community) setBoardStats({
           ...data.community,
           avatar_url: resolveAvatarUrl(data.community.avatar_url) ?? null,
@@ -361,7 +368,7 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
     isConnected: realtimeConnected,
   } = useCommunityRealtime({
     communityId: activeCommunity?.id ?? null,
-    userId: userIdRef.current,
+    userId: authUser?.id ?? null,
     onNewMessage: handleNewMessage,
     onMessageUpdate: handleMessageUpdate,
     onRankUpdate: handleRankUpdate,
@@ -381,10 +388,15 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
     }
   }, [authLoading, isAuthenticated]);
 
-  // ─── Reset state on sign-out ────────────────────────────────
+  const previousAccount = useRef<string | null>(null);
   useEffect(() => {
     if (authLoading) return;
-    if (!isAuthenticated) {
+    const account = isAuthenticated ? authUser?.id : null;
+    if (!account || (previousAccount.current && previousAccount.current !== account)) {
+      selection.current++;
+      activeCommunityRef.current = null;
+      requests.current.clear();
+      profileCache.clear();
       setCommunities([]);
       setActiveCommunity(null);
       setMembers([]);
@@ -400,9 +412,11 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
       setGlobalRankingsPeriod('weekly');
       setUserCommunityRanks([]);
       messagesCursorRef.current = null;
-      hasMoreMessagesRef.current = true;
+      paging.current = false;
+      setHasMoreMessages(false);
     }
-  }, [isAuthenticated, authLoading]);
+    previousAccount.current = account ?? null;
+  }, [isAuthenticated, authLoading, authUser?.id]);
 
   // ═══════════════════════════════════════════════════════════════
   // Board auto-refresh: poll every 30s when a community is active
@@ -424,7 +438,7 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
     if (boardStats && !boardPollStartedRef.current) {
       boardPollStartedRef.current = true;
       boardPollRef.current = setInterval(() => {
-        if (isMounted.current && activeCommunityRef.current) {
+        if (!document.hidden && isMounted.current && activeCommunityRef.current) {
           refreshRankingsInternal(activeCommunityRef.current.id);
         }
       }, 30_000);
@@ -448,43 +462,76 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
       setLoading(prev => ({ ...prev, communities: false }));
       return;
     }
+    const current = beginRead('fetchCommunities');
     try {
       setLoading(prev => ({ ...prev, communities: true }));
-      const response = await apiFetch('/api/communities');
-      if (!response.ok) {
-        throw new Error(`Failed to fetch communities: ${response.status}`);
+      const all = new Map<string, CommunityListResponse['communities'][number]>();
+      for (let page = 1; current(); page++) {
+        const response = await apiFetch(`/api/communities?limit=100&page=${page}`);
+        if (!response.ok) throw new Error(`Failed to fetch communities: ${response.status}`);
+        const data: CommunityListResponse = await response.json();
+        const previousSize = all.size;
+        for (const community of data.communities ?? []) all.set(community.id, community);
+        if (!data.pagination?.hasMore || previousSize === all.size) break;
       }
-      const data: CommunityListResponse = await response.json();
-      if (isMounted.current) {
-        const resolved = (data.communities ?? []).map((c: any) => ({
+      if (current()) {
+        const resolved = Array.from(all.values()).map((c: any) => ({
           ...c,
           avatar_url: resolveAvatarUrl(c.avatar_url) ?? null,
         }));
         setCommunities(resolved as CommunityWithMembership[]);
+        const active = activeCommunityRef.current;
+        if (active) {
+          const updated = resolved.find(c => c.id === active.id);
+          if (updated) {
+            activeCommunityRef.current = updated;
+            setActiveCommunity(updated);
+          } else {
+            // Membership was removed while this panel was open.
+            activeCommunityRef.current = null;
+            selection.current++;
+            setActiveCommunity(null);
+            setMessages([]);
+            setMembers([]);
+            setPrivacySettings(null);
+            setInviteCodes([]);
+            setBoardStats(null);
+            setBoardSignals([]);
+            setRankings([]);
+            setRemarks([]);
+          }
+        }
       }
     } catch (err) {
     } finally {
-      if (isMounted.current) {
+      if (current()) {
         setLoading(prev => ({ ...prev, communities: false }));
       }
     }
   }, []);
 
   const fetchMembers = useCallback(async (communityId: string) => {
+    if (activeCommunityRef.current?.id !== communityId) return;
+    const current = beginRead('fetchMembers', communityId);
     try {
       setLoading(prev => ({ ...prev, members: true }));
-      const response = await apiFetch(`/api/communities/${communityId}/members`);
-      if (!response.ok) {
-        throw new Error(`Failed to fetch members: ${response.status}`);
+      const all = new Map<string, CommunityMember>();
+      for (let offset = 0; current();) {
+        const response = await apiFetch(`/api/communities/${communityId}/members?status=active&limit=100&offset=${offset}`);
+        if (!response.ok) throw new Error(`Failed to fetch members: ${response.status}`);
+        const data: CommunityMemberListResponse = await response.json();
+        const previousSize = all.size;
+        for (const member of data.members ?? []) all.set(member.user_id, member);
+        if (!data.pagination?.hasMore || all.size === previousSize) break;
+        offset += data.members.length;
       }
-      const data: CommunityMemberListResponse = await response.json();
-      if (isMounted.current) {
-        // Map API response: profiles data → user_name / user_avatar at top level
-        const rawMembers = data.members ?? [];
+      if (current()) {
+        const rawMembers = Array.from(all.values());
         const mapped = rawMembers.map((m: any) => {
           const rawAvatar = m.user_avatar || m.profiles?.avatar_url;
           return {
             ...m,
+            community_id: communityId,
             user_name: m.user_name || m.profiles?.name || null,
             user_avatar: resolveAvatarUrl(rawAvatar) ?? null,
           };
@@ -505,13 +552,15 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
       }
     } catch (err) {
     } finally {
-      if (isMounted.current) {
+      if (current()) {
         setLoading(prev => ({ ...prev, members: false }));
       }
     }
   }, []);
 
   const fetchMessages = useCallback(async (communityId: string) => {
+    if (activeCommunityRef.current?.id !== communityId) return;
+    const current = beginRead('fetchMessages', communityId);
     try {
       setLoading(prev => ({ ...prev, messages: true }));
       const response = await apiFetch(
@@ -521,7 +570,7 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
         throw new Error(`Failed to fetch messages: ${response.status}`);
       }
       const data: CommunityMessageListResponse = await response.json();
-      if (isMounted.current) {
+      if (current()) {
         // Map API response: normalize sender profile data to flat fields
         const rawMessages = data.messages ?? [];
         const mapped = rawMessages.map(normalizeMessage);
@@ -537,7 +586,7 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
             });
           }
         }
-        setMessages(mapped);
+        setMessages(prev => mergeChat(communityId, [...prev, ...mapped]));
         // Set cursor to the oldest message for pagination
         if ((data.messages ?? []).length > 0) {
           const oldest = data.messages[data.messages.length - 1];
@@ -545,24 +594,26 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
         } else {
           messagesCursorRef.current = null;
         }
-        hasMoreMessagesRef.current = data.hasMore ?? false;
+        setHasMoreMessages(!!data.hasMore && !!data.messages?.length);
       }
     } catch (err) {
     } finally {
-      if (isMounted.current) {
+      if (current()) {
         setLoading(prev => ({ ...prev, messages: false }));
       }
     }
   }, []);
 
   const fetchRemarks = useCallback(async (communityId: string) => {
+    if (activeCommunityRef.current?.id !== communityId) return;
+    const current = beginRead('fetchRemarks', communityId);
     try {
       const response = await apiFetch(`/api/communities/${communityId}/remarks`);
       if (!response.ok) {
         throw new Error(`Failed to fetch remarks: ${response.status}`);
       }
       const data = await response.json();
-      if (isMounted.current) {
+      if (current()) {
         setRemarks(data.remarks ?? []);
       }
     } catch (err) {
@@ -570,6 +621,8 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const fetchRankings = useCallback(async (communityId: string, period?: 'weekly' | 'monthly') => {
+    if (activeCommunityRef.current?.id !== communityId) return;
+    const current = beginRead('fetchRankings', communityId);
     try {
       setLoading(prev => ({ ...prev, rankings: true }));
       const url = period
@@ -580,7 +633,7 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
         throw new Error(`Failed to fetch rankings: ${response.status}`);
       }
       const data: CommunityRankingListResponse = await response.json();
-      if (isMounted.current) {
+      if (current()) {
         setRankings((data.rankings ?? []).map((r: any) => ({
           ...r,
           user_avatar: resolveAvatarUrl(r.user_avatar) ?? null,
@@ -588,13 +641,17 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
       }
     } catch (err) {
     } finally {
-      if (isMounted.current) {
+      if (current()) {
         setLoading(prev => ({ ...prev, rankings: false }));
       }
     }
   }, []);
 
   const fetchBoardData = useCallback(async (communityId: string, period?: 'weekly' | 'monthly') => {
+    if (activeCommunityRef.current?.id !== communityId) return;
+    boardPeriod.current = period ?? 'weekly';
+    const current = beginRead('board', communityId);
+    requests.current.set('boardPending', Symbol());
     try {
       setLoading(prev => ({ ...prev, board: true }));
       const url = period
@@ -605,7 +662,7 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
         throw new Error(`Failed to fetch board data: ${response.status}`);
       }
       const data = await response.json();
-      if (isMounted.current) {
+      if (current()) {
         setBoardStats(data.community
           ? {
               ...data.community,
@@ -620,18 +677,21 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
       }
     } catch (err) {
     } finally {
-      if (isMounted.current) {
+      if (current()) {
+        requests.current.delete('boardPending');
         setLoading(prev => ({ ...prev, board: false }));
       }
     }
   }, []);
 
   const fetchInviteCodes = useCallback(async (communityId: string) => {
+    if (activeCommunityRef.current?.id !== communityId) return;
+    const current = beginRead('fetchInviteCodes', communityId);
     try {
       const response = await apiFetch(`/api/communities/${communityId}/invites`);
       if (!response.ok) return;
       const data = await response.json();
-      if (isMounted.current) {
+      if (current()) {
         setInviteCodes(data.codes ?? []);
       }
     } catch (err) {
@@ -639,11 +699,13 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const fetchPrivacySettings = useCallback(async (communityId: string) => {
+    if (activeCommunityRef.current?.id !== communityId) return;
+    const current = beginRead('fetchPrivacySettings', communityId);
     try {
       const response = await apiFetch(`/api/communities/${communityId}/privacy`);
       if (!response.ok) return;
       const data = await response.json();
-      if (isMounted.current) {
+      if (current()) {
         setPrivacySettings(data.privacy ?? null);
       }
     } catch (err) {
@@ -652,6 +714,7 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
 
   const fetchGlobalRankings = useCallback(async (period?: 'weekly' | 'monthly') => {
     if (!userIdRef.current) return;
+    const current = beginRead('fetchGlobalRankings');
     try {
       const selectedPeriod = period ?? 'weekly';
       setGlobalRankingsLoading(true);
@@ -661,14 +724,14 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
         throw new Error(`Failed to fetch global rankings: ${response.status}`);
       }
       const data = await response.json();
-      if (isMounted.current) {
+      if (current()) {
         setGlobalRankings(data.rankings ?? []);
         setGlobalRankingsPeriod(selectedPeriod);
         setUserCommunityRanks(data.user_community_ranks ?? []);
       }
     } catch (err) {
     } finally {
-      if (isMounted.current) {
+      if (current()) {
         setGlobalRankingsLoading(false);
       }
     }
@@ -722,10 +785,14 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
   // Action Functions
   // ═══════════════════════════════════════════════════════════════
 
-  const selectCommunity = useCallback(async (id: string) => {
+  const selectCommunity = useCallback(async (id: string | null) => {
     const community = communities.find(c => c.id === id) ?? null;
-    if (!community) return;
-
+    if (id && !community) return;
+    selection.current++;
+    boardPeriod.current = 'weekly';
+    requests.current.delete('boardPending');
+    setMembers([]);
+    setLoading(prev => ({ ...prev, members: false, messages: false, rankings: false, board: false }));
     setActiveCommunity(community);
     activeCommunityRef.current = community;
     setMessages([]);
@@ -736,8 +803,10 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
     setBoardStats(null);
     setBoardSignals([]);
     messagesCursorRef.current = null;
-    hasMoreMessagesRef.current = true;
+    paging.current = false;
+    setHasMoreMessages(false);
 
+    if (!id) return;
     // Fetch all community data in parallel
     await Promise.all([
       fetchMembers(id),
@@ -787,21 +856,14 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
         throw new Error(errData.error || `Failed to update community: ${response.status}`);
       }
       await fetchCommunities();
-      // Update activeCommunity if it's the one being edited
-      if (activeCommunityRef.current?.id === id) {
-        const updated = communities.find(c => c.id === id);
-        if (updated) {
-          setActiveCommunity(updated);
-          activeCommunityRef.current = updated;
-        }
-      }
       incrementDataVersion();
       markActionTaken('community:update');
       toast({ title: 'Community updated' });
     } catch (err) {
       toast({ title: 'Error updating community', description: err instanceof Error ? err.message : 'Unknown error', variant: 'destructive' });
+      throw err;
     }
-  }, [fetchCommunities, communities]);
+  }, [fetchCommunities]);
 
   const transferOwnership = useCallback(async (communityId: string, targetUserId: string) => {
     try {
@@ -920,6 +982,7 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
       markActionTaken('community:kick');
     } catch (err) {
       toast({ title: 'Error removing member', description: err instanceof Error ? err.message : 'Unknown error', variant: 'destructive' });
+      throw err;
     }
   }, [fetchMembers]);
 
@@ -938,6 +1001,7 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
       markActionTaken('community:update_role');
     } catch (err) {
       toast({ title: 'Error updating role', description: err instanceof Error ? err.message : 'Unknown error', variant: 'destructive' });
+      throw err;
     }
   }, [fetchMembers]);
 
@@ -977,11 +1041,15 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
       markActionTaken('community:revoke_invite');
     } catch (err) {
       toast({ title: 'Error revoking invite code', description: err instanceof Error ? err.message : 'Unknown error', variant: 'destructive' });
+      throw err;
     }
   }, [fetchInviteCodes]);
 
   const sendMessage = useCallback(async (communityId: string, content: string, options?: Partial<CommunityMessageCreateInput>) => {
-    const tempId = `temp-${Date.now()}`;
+    if (communityId !== activeCommunityRef.current?.id) throw new Error('Community changed');
+    const generation = selection.current;
+    const clientId = options?.clientId ?? crypto.randomUUID();
+    const tempId = `temp-${clientId}`;
     try {
       // Optimistic: append a temporary message
       // Look up cached profile for the current user to show name/avatar immediately
@@ -995,7 +1063,7 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
         reply_to_id: options?.replyToId ?? null,
         edited_at: null,
         deleted_at: null,
-        client_id: options?.clientId ?? null,
+        client_id: clientId,
         device_id: null,
         client_timestamp: new Date().toISOString(),
         created_at: new Date().toISOString(),
@@ -1004,7 +1072,7 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
         sender_avatar: cachedProfile?.avatar_url,
       };
 
-      setMessages(prev => [...prev, optimisticMessage]);
+      setMessages(prev => mergeChat(communityId, [...prev, optimisticMessage]));
 
       const response = await apiFetch(`/api/communities/${communityId}/messages`, {
         method: 'POST',
@@ -1013,7 +1081,7 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
           content,
           messageType: options?.messageType ?? 'text',
           replyToId: options?.replyToId,
-          clientId: options?.clientId,
+          clientId,
         }),
       });
       if (!response.ok) {
@@ -1022,22 +1090,22 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
       }
       const result = await response.json();
 
-      // Replace optimistic message with real one (normalize to flat sender fields)
+      if (generation !== selection.current || activeCommunityRef.current?.id !== communityId) return;
       if (result.message) {
         const normalized = normalizeMessage(result.message);
-        setMessages(prev =>
-          prev.map(m => m.id === tempId ? normalized : m)
-        );
+        setMessages(prev => mergeChat(communityId, [...prev.filter(m => m.id !== tempId), normalized]));
       } else {
-        // If no message returned, refetch to ensure consistency
+        setMessages(prev => prev.filter(m => m.id !== tempId));
         await fetchMessages(communityId);
       }
 
       markActionTaken('community:send_message');
     } catch (err) {
+      if (generation !== selection.current) throw err;
       // Remove optimistic message on failure
       setMessages(prev => prev.filter(m => m.id !== tempId));
       toast({ title: 'Error sending message', description: err instanceof Error ? err.message : 'Unknown error', variant: 'destructive' });
+      throw err;
     }
   }, [fetchMessages]);
 
@@ -1059,6 +1127,7 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
       markActionTaken('community:edit_message');
     } catch (err) {
       toast({ title: 'Error editing message', description: err instanceof Error ? err.message : 'Unknown error', variant: 'destructive' });
+      throw err;
     }
   }, []);
 
@@ -1076,6 +1145,7 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
       markActionTaken('community:delete_message');
     } catch (err) {
       toast({ title: 'Error deleting message', description: err instanceof Error ? err.message : 'Unknown error', variant: 'destructive' });
+      throw err;
     }
   }, []);
 
@@ -1126,6 +1196,7 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const updatePrivacy = useCallback(async (communityId: string, data: CommunityPrivacyUpdateInput) => {
+    const generation = selection.current;
     try {
       const response = await apiFetch(`/api/communities/${communityId}/privacy`, {
         method: 'PUT',
@@ -1136,38 +1207,47 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
         const errData = await response.json().catch(() => ({}));
         throw new Error(errData.error || `Failed to update privacy: ${response.status}`);
       }
-      await fetchPrivacySettings(communityId);
+      const result = await response.json();
+      if (!result.privacy) throw new Error('Missing privacy settings');
+      if (activeCommunityRef.current?.id === communityId && generation === selection.current) {
+        requests.current.delete('fetchPrivacySettings');
+        setPrivacySettings(result.privacy);
+      }
       markActionTaken('community:update_privacy');
       toast({ title: 'Privacy settings updated' });
     } catch (err) {
       toast({ title: 'Error updating privacy', description: err instanceof Error ? err.message : 'Unknown error', variant: 'destructive' });
+      throw err;
     }
   }, [fetchPrivacySettings]);
 
   const fetchMoreMessages = useCallback(async () => {
-    if (!activeCommunityRef.current || !hasMoreMessagesRef.current || !messagesCursorRef.current) {
-      return;
-    }
+    const communityId = activeCommunityRef.current?.id;
+    const generation = selection.current;
+    if (!communityId || paging.current || !hasMoreMessages || !messagesCursorRef.current) return;
+    paging.current = true;
     try {
-      const communityId = activeCommunityRef.current.id;
       const response = await apiFetch(
         `/api/communities/${communityId}/messages?limit=${MESSAGES_PAGE_SIZE}&before=${encodeURIComponent(messagesCursorRef.current)}`
       );
-      if (!response.ok) return;
+      if (!response.ok) throw new Error('Chat history unavailable');
       const data: CommunityMessageListResponse = await response.json();
-      if (isMounted.current) {
+      if (isMounted.current && generation === selection.current && communityId === activeCommunityRef.current?.id) {
         // Prepend older messages (normalize to flat sender fields)
         const older = (data.messages ?? []).map(normalizeMessage);
-        setMessages(prev => [...older, ...prev]);
+        setMessages(prev => mergeChat(communityId, [...prev, ...older]));
         if ((data.messages ?? []).length > 0) {
           const oldest = data.messages[data.messages.length - 1];
           messagesCursorRef.current = oldest.created_at;
         }
-        hasMoreMessagesRef.current = data.hasMore ?? false;
+        setHasMoreMessages(!!data.hasMore && !!data.messages?.length);
       }
     } catch (err) {
+      toast({ title: 'Could not load older messages', variant: 'destructive' });
+    } finally {
+      if (generation === selection.current) paging.current = false;
     }
-  }, []);
+  }, [hasMoreMessages]);
 
   const refreshRankings = useCallback(async (communityId: string) => {
     await fetchRankings(communityId);
@@ -1228,7 +1308,7 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
       fetchCommunities();
       fetchGlobalRankings('weekly');
     }
-  }, [isAuthenticated, authLoading, fetchCommunities, fetchGlobalRankings]);
+  }, [isAuthenticated, authLoading, authUser?.id, fetchCommunities, fetchGlobalRankings]);
 
   // Loading timeout safety net
   useEffect(() => {
@@ -1281,6 +1361,8 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
 
     // Actions
     fetchCommunities,
+    hasMoreMessages,
+    fetchPrivacySettings,
     selectCommunity,
     createCommunity,
     updateCommunity,
@@ -1311,7 +1393,7 @@ export function CommunityProvider({ children }: { children: React.ReactNode }) {
     resolveCommunityConflict,
   }), [
     communities, activeCommunity, members, messages, remarks,
-    rankings, inviteCodes, privacySettings, loading,
+    rankings, inviteCodes, privacySettings, loading, hasMoreMessages, boardStats, boardSignals, fetchBoardData,
     onlineMembers, realtimeConnected,
     fetchCommunities, selectCommunity, createCommunity,
     updateCommunity, deleteCommunity, joinCommunity,

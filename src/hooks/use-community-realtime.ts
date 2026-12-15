@@ -55,6 +55,7 @@ export function useCommunityRealtime({
   enabled = true,
 }: UseCommunityRealtimeOptions): UseCommunityRealtimeResult {
   const [onlineMembers, setOnlineMembers] = useState<Map<string, string>>(new Map());
+  const [attempt, setAttempt] = useState(0);
   const [isConnected, setIsConnected] = useState(false);
 
   // Refs for stable callback access
@@ -79,16 +80,6 @@ export function useCommunityRealtime({
   // Improvement 3: Presence sync debounce timer ref
   const presenceSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Mount tracking for safe async operations
-  const isMounted = useRef(true);
-
-  useEffect(() => {
-    isMounted.current = true;
-    return () => {
-      isMounted.current = false;
-    };
-  }, []);
-
   // Sync presence state from Supabase Presence
   const syncPresence = useCallback((presenceState: PresenceState) => {
     const memberMap = new Map<string, string>();
@@ -103,6 +94,7 @@ export function useCommunityRealtime({
   }, []);
 
   useEffect(() => {
+    let disposed = false;
     // Skip if no community or disabled
     if (!communityId || !enabled || !userId) {
       // Cleanup any existing subscriptions
@@ -119,11 +111,8 @@ export function useCommunityRealtime({
         channelsRef.current = [];
         subscriptionRef.current = null;
         isConnectedRef.current = false;
-        // Defer setState to avoid cascading renders
-        setTimeout(() => {
-          setIsConnected(false);
-          setOnlineMembers(new Map());
-        }, 0);
+        setIsConnected(false);
+        setOnlineMembers(new Map());
       }
       return;
     }
@@ -163,6 +152,7 @@ export function useCommunityRealtime({
           filter: `community_id=eq.${communityId}`,
         },
         (payload: any) => {
+          if (disposed) return;
           const message = payload.new as CommunityMessage;
           onNewMessageRef.current?.(message);
         }
@@ -176,29 +166,28 @@ export function useCommunityRealtime({
           filter: `community_id=eq.${communityId}`,
         },
         (payload: any) => {
+          if (disposed) return;
           const message = payload.new as CommunityMessage;
           onMessageUpdateRef.current?.(message);
         }
       )
       // Improvement 1: Reconnection logic on CHANNEL_ERROR / TIMED_OUT
       .subscribe((status: string, err?: any) => {
+        if (disposed) return;
         if (status === 'SUBSCRIBED') {
+          if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+          reconnectTimerRef.current = null;
           isConnectedRef.current = true;
           setIsConnected(true);
         } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
           isConnectedRef.current = false;
           setIsConnected(false);
           // Attempt reconnection after delay
-          if (isMounted.current) {
-            const reconnectTimer = setTimeout(() => {
-              if (isMounted.current && subscriptionRef.current === communityId) {
-                // Reset subscription ref to allow re-subscription
-                subscriptionRef.current = null;
-                // The effect will re-run and re-subscribe
-              }
-            }, 5000); // 5 second delay before reconnect
-            // Store timer ref for cleanup
-            reconnectTimerRef.current = reconnectTimer;
+          if (!reconnectTimerRef.current) {
+            reconnectTimerRef.current = setTimeout(() => {
+              reconnectTimerRef.current = null;
+              if (!disposed && !isConnectedRef.current) setAttempt(previous => previous + 1);
+            }, 5000);
           }
         }
       });
@@ -210,7 +199,7 @@ export function useCommunityRealtime({
         'broadcast' as any,
         { event: 'rank_update' },
         () => {
-          onRankUpdateRef.current?.();
+          if (!disposed) onRankUpdateRef.current?.();
         }
       )
       .subscribe();
@@ -226,7 +215,7 @@ export function useCommunityRealtime({
       })
       // Improvement 3: Debounce presence sync — only sync at most once per 500ms
       .on('presence', { event: 'sync' }, () => {
-        if (presenceSyncTimerRef.current) return;
+        if (disposed || presenceSyncTimerRef.current) return;
         presenceSyncTimerRef.current = setTimeout(() => {
           presenceSyncTimerRef.current = null;
           const state = presenceChannel.presenceState() as PresenceState;
@@ -240,6 +229,7 @@ export function useCommunityRealtime({
         // Individual leave — update is handled by sync event above
       })
       .subscribe(async (status: string) => {
+        if (disposed) return;
         if (status === 'SUBSCRIBED') {
           // Track our presence once subscribed
           await presenceChannel.track({
@@ -254,6 +244,7 @@ export function useCommunityRealtime({
 
     // ─── Cleanup ──────────────────────────────────────────────────
     return () => {
+      disposed = true;
       // Improvement 1: Clean up reconnect timer
       if (reconnectTimerRef.current) {
         clearTimeout(reconnectTimerRef.current);
@@ -275,12 +266,10 @@ export function useCommunityRealtime({
       subscriptionRef.current = null;
       isConnectedRef.current = false;
       // Defer setState to avoid cascading renders
-      setTimeout(() => {
-        setIsConnected(false);
-        setOnlineMembers(new Map());
-      }, 0);
+      setIsConnected(false);
+      setOnlineMembers(new Map());
     };
-  }, [communityId, userId, enabled, syncPresence]);
+  }, [communityId, userId, enabled, syncPresence, attempt]);
 
   return {
     onlineMembers,

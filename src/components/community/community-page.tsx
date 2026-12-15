@@ -397,13 +397,21 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
 
   // Join community form
   const [inviteCode, setInviteCode] = useState('');
+  const [creatingInvite, setCreatingInvite] = useState(false);
+  const [joining, setJoining] = useState(false);
   const [joinError, setJoinError] = useState('');
 
   // Chat
+  const roomRef = useRef<string | null>(null);
+  const detailRequest = useRef(0);
+  const [sending, setSending] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [privacySaving, setPrivacySaving] = useState(false);
+  const pendingSend = useRef<{ id: string; content: string; reply?: string } | null>(null);
   const [messageInput, setMessageInput] = useState('');
   const [editInput, setEditInput] = useState('');
-  const chatScrollRef = useRef<HTMLDivElement>(null);
-  const messageInputRef = useRef<HTMLInputElement>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const messageInputRef = useRef<HTMLTextAreaElement>(null);
   const { theme: currentTheme } = useTheme();
 
   // Keyboard awareness — tracks visualViewport so the chat container
@@ -668,6 +676,9 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
   // ─── Handlers ────────────────────────────────────────────────────────────
 
   const handleSelectCommunity = useCallback((communityId: string) => {
+    if (!communityCtx.communities.some(c => c.id === communityId)) return;
+    roomRef.current = communityId;
+    setLeaderboardPeriod('weekly');
     setSelectedCommunityId(communityId);
     setActiveTab('chat');
     // Reset notification tracking so initial messages don't trigger toasts
@@ -678,13 +689,38 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
   }, [communityCtx, onDepthChange]);
 
   const handleBackToCommunities = useCallback(() => {
+    roomRef.current = null;
+    detailRequest.current++;
+    pendingSend.current = null;
+    void communityCtx.selectCommunity(null);
+    setMessageInput('');
+    setSending(false);
+    setLoadingOlder(false);
+    setPrivacySaving(false);
+    setEditInput('');
+    setMemberStatsDialogOpen(false);
+    setSelectedMember(null);
+    setMemberDetailStats(null);
+    setCommunityPhotos([]);
+    setLightboxIndex(null);
+    setSettingsAvatarPreview(null);
+    setTransferTarget(null);
+    setTransferDialogOpen(false);
+    setDeleteDialogOpen(false);
+    setLeaveDialogOpen(false);
     setSelectedCommunityId(null);
     setActiveTab('chat');
     setContextMenuMessageId(null);
     setEditingMessageId(null);
     setReplyToMessage(null);
     onDepthChange?.(false);
-  }, [onDepthChange]);
+  }, [onDepthChange, communityCtx]);
+
+  useEffect(() => {
+    if (selectedCommunityId && (!user?.id || !communityCtx.activeCommunity)) {
+      handleBackToCommunities();
+    }
+  }, [user?.id, selectedCommunityId, communityCtx.activeCommunity, handleBackToCommunities]);
 
   const handleCreateCommunity = useCallback(async () => {
     if (newName.trim().length < 3) {
@@ -714,15 +750,22 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
         isPrivate: true,
       });
       // Step 2: Upload avatar separately via dedicated endpoint
-      if (community && pendingAvatar) {
-        const response = await apiFetch(`/api/communities/${community.id}/avatar`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ image: pendingAvatar }),
-        });
-        if (response.ok) {
+      if (!community) {
+        setCreateError(t('community.error.createFailed'));
+        return;
+      }
+      if (pendingAvatar) {
+        try {
+          const response = await apiFetch(`/api/communities/${community.id}/avatar`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ image: pendingAvatar }),
+          });
+          if (!response.ok) throw new Error('Avatar upload failed');
           const result = await response.json();
           await communityCtx.updateCommunity(community.id, { avatarUrl: result.avatarUrl });
+        } catch {
+          toast.error(t('community.error.uploadFailed'));
         }
       }
       setCreateDialogOpen(false);
@@ -745,14 +788,20 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
   }, [newName, newDescription, newAvatarUrl, communityCtx, nameAvailable]);
 
   const handleJoinCommunity = useCallback(async () => {
+    if (joining) return;
     const code = inviteCode.trim().toUpperCase();
     if (code.length !== 8) {
       setJoinError(t('community.error.inviteCodeLength'));
       return;
     }
     setJoinError('');
+    setJoining(true);
     try {
-      await communityCtx.joinCommunity(code);
+      const joined = await communityCtx.joinCommunity(code);
+      if (!joined) {
+        setJoinError(t('community.error.joinFailed'));
+        return;
+      }
       setJoinDialogOpen(false);
       setInviteCode('');
     } catch (err: any) {
@@ -766,27 +815,37 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
       } else {
         setJoinError(msg);
       }
+    } finally {
+      setJoining(false);
     }
-  }, [inviteCode, communityCtx]);
+  }, [inviteCode, communityCtx, joining, t]);
 
   const handleSendMessage = useCallback(async () => {
     const content = messageInput.trim();
-    if (!content || !selectedCommunityId) return;
-    setMessageInput('');
+    if (!content || !selectedCommunityId || sending) return;
+    const reply = replyToMessage?.id;
+    const previous = pendingSend.current;
+    const request = previous && previous.content === content && previous.reply === reply
+      ? previous : { content, reply, id: crypto.randomUUID() };
+    pendingSend.current = request;
+    nearBottom.current = true;
+    setSending(true);
     try {
-      await communityCtx.sendMessage(selectedCommunityId, content, {
-        replyToId: replyToMessage?.id,
-      });
+      await communityCtx.sendMessage(selectedCommunityId, content, { replyToId: reply, clientId: request.id });
+      if (pendingSend.current !== request) return;
+      pendingSend.current = null;
+      setMessageInput('');
       setReplyToMessage(null);
-      // Re-focus textarea so the keyboard stays open (Instagram-like UX)
-      messageInputRef.current?.focus();
-      setTimeout(() => scrollChatToBottom(true), 100);
-    } catch (err) {
-      setMessageInput(content);
-      messageInputRef.current?.focus();
+      if (messageInputRef.current) messageInputRef.current.style.height = 'auto';
+    } catch {
+      // The provider reports the error. Keep the text and retry ID.
+    } finally {
+      if (roomRef.current === selectedCommunityId) {
+        setSending(false);
+        messageInputRef.current?.focus();
+      }
     }
-  // scrollChatToBottom is a stable useCallback([]) — safe to omit from deps
-  }, [messageInput, replyToMessage, selectedCommunityId, communityCtx]);
+  }, [messageInput, replyToMessage, selectedCommunityId, communityCtx, sending]);
 
   const handleEditMessage = useCallback(async (messageId: string) => {
     const content = editInput.trim();
@@ -810,19 +869,27 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
   }, [selectedCommunityId, communityCtx]);
 
   const handleCopyInviteCode = useCallback((code: string) => {
-    navigator.clipboard.writeText(code).then(() => {
-      toast.success(t('community.toast.codeCopied'));
-    });
-  }, []);
+    if (!navigator.clipboard) {
+      toast.error('Clipboard unavailable');
+      return;
+    }
+    navigator.clipboard.writeText(code).then(
+      () => toast.success(t('community.toast.codeCopied')),
+      () => toast.error('Unable to copy invite code')
+    );
+  }, [t]);
 
   const handleCreateInviteCode = useCallback(async () => {
-    if (!selectedCommunityId) return;
+    if (!selectedCommunityId || creatingInvite) return;
+    setCreatingInvite(true);
     try {
-      await communityCtx.createInviteCode(selectedCommunityId);
+      const invite = await communityCtx.createInviteCode(selectedCommunityId);
+      if (!invite) return;
       toast.success(t('community.toast.codeCreated'));
-    } catch (err) {
+    } finally {
+      setCreatingInvite(false);
     }
-  }, [selectedCommunityId, communityCtx]);
+  }, [selectedCommunityId, communityCtx, creatingInvite, t]);
 
   const handleRevokeInviteCode = useCallback(async (code: string) => {
     if (!selectedCommunityId) return;
@@ -1017,14 +1084,18 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
   }, [selectedCommunityId, settingsAvatarPreview, communityCtx]);
 
   const handleUpdatePrivacy = useCallback(async (field: string, value: boolean) => {
-    if (!selectedCommunityId) return;
+    if (!selectedCommunityId || privacySaving || !communityCtx.privacySettings) return;
+    setPrivacySaving(true);
     try {
       // Map boolean toggle to the context's enum format
       const privacyValue = value ? 'everyone' : 'nobody';
       await communityCtx.updatePrivacy(selectedCommunityId, { [field]: privacyValue });
-    } catch (err) {
+    } catch {
+      // Keep the last confirmed settings.
+    } finally {
+      if (roomRef.current === selectedCommunityId) setPrivacySaving(false);
     }
-  }, [selectedCommunityId, communityCtx]);
+  }, [selectedCommunityId, communityCtx, privacySaving]);
 
   // ─── Community Photos Handlers ─────────────────────────────────────────
 
@@ -1034,7 +1105,7 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
       const res = await apiFetch(`/api/communities/${selectedCommunityId}/photos`);
       if (res.ok) {
         const data = await res.json();
-        setCommunityPhotos(data.photos ?? []);
+        if (roomRef.current === selectedCommunityId) setCommunityPhotos(data.photos ?? []);
       }
     } catch {
       // Silent fail
@@ -1058,6 +1129,7 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
         });
         if (res.ok) {
           const data = await res.json();
+          if (roomRef.current !== selectedCommunityId) return;
           if (data.photo) setCommunityPhotos(prev => [...prev, data.photo]);
           toast.success(t('community.toast.photoUploaded'));
         } else {
@@ -1131,6 +1203,7 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
 
   const handleOpenMemberDetail = useCallback(async (member: CommunityMember) => {
     if (!selectedCommunityId) return;
+    const request = ++detailRequest.current;
     setSelectedMember(member);
     setMemberStatsDialogOpen(true);
     setMemberDetailLoading(true);
@@ -1138,10 +1211,10 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
 
     try {
       const statsData = await communityCtx.getMemberStats(selectedCommunityId, member.user_id);
-      if (statsData) setMemberDetailStats(statsData);
+      if (request === detailRequest.current && statsData) setMemberDetailStats(statsData);
     } catch (err) {
     } finally {
-      setMemberDetailLoading(false);
+      if (request === detailRequest.current) setMemberDetailLoading(false);
     }
   }, [selectedCommunityId, communityCtx]);
 
@@ -1159,19 +1232,47 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
     }
   }, []);
 
-  // Auto-scroll to bottom on new messages
-  useEffect(() => {
-    if (activeTab === 'chat') {
-      scrollChatToBottom();
-    }
-  }, [messages, activeTab, scrollChatToBottom]);
+  const latestId = messages.at(-1)?.id;
+  const nearBottom = useRef(true);
+  const anchor = useRef<{ height: number; top: number; first?: string } | null>(null);
+  const firstId = messages[0]?.id;
+  // The animated detail panel can mount after the initial messages have arrived.
+  const attachChat = useCallback((element: HTMLDivElement | null) => {
+    chatScrollRef.current = element;
+    nearBottom.current = true;
+    anchor.current = null;
+    if (element) requestAnimationFrame(() => {
+      if (chatScrollRef.current === element) scrollChatToBottom();
+    });
+  }, [scrollChatToBottom]);
+
+  useLayoutEffect(() => {
+    const saved = anchor.current;
+    if (!saved || loadingOlder) return;
+    anchor.current = null;
+    const viewport = chatScrollRef.current?.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]');
+    if (viewport && saved.first !== firstId) viewport.scrollTop = saved.top + viewport.scrollHeight - saved.height;
+  }, [firstId, loadingOlder]);
+
+  useLayoutEffect(() => {
+    if (activeTab === 'chat' && nearBottom.current && !messagesLoading) scrollChatToBottom();
+  }, [latestId, activeTab, messagesLoading, scrollChatToBottom]);
+
+  const loadOlder = async () => {
+    if (loadingOlder) return;
+    const viewport = chatScrollRef.current?.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]');
+    if (viewport) anchor.current = { height: viewport.scrollHeight, top: viewport.scrollTop, first: firstId };
+    setLoadingOlder(true);
+    try { await communityCtx.fetchMoreMessages(); }
+    finally { if (roomRef.current === selectedCommunityId) setLoadingOlder(false); }
+  };
 
   // When the keyboard opens/closes, the container resizes via communityDetailStyle
   // (position: fixed + vvHeight). We must scroll AFTER React has committed the new
   // layout to the DOM, otherwise the scroll is calculated against the old dimensions.
   // useLayoutEffect fires synchronously after DOM mutations but before browser paint.
   useLayoutEffect(() => {
-    if (activeTab === 'chat' && vvHeight !== null) {
+    if (activeTab === 'chat' && nearBottom.current && vvHeight !== null) {
       scrollChatToBottom(false);
     }
   }, [vvHeight, activeTab, scrollChatToBottom]);
@@ -1221,7 +1322,7 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
   // exactly the visible area above the keyboard (Instagram-like behavior).
   // Also scrolls to bottom on every resize event.
   useEffect(() => {
-    if (activeTab !== 'chat' && !selectedCommunityId) return;
+    if (activeTab !== 'chat' || !selectedCommunityId) return;
     const vv = window.visualViewport;
     if (!vv) return;
 
@@ -1259,7 +1360,7 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
       setSettingsDescription(currentCommunity.description || '');
       setSettingsMaxMembers(currentCommunity.max_members || 50);
     }
-  }, [currentCommunity]);
+  }, [currentCommunity?.id, currentCommunity?.name, currentCommunity?.description, currentCommunity?.max_members]);
 
   // Fetch community photos when selected
   useEffect(() => {
@@ -1656,9 +1757,20 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
     return (
       <div className="flex flex-col h-full">
         {/* Messages */}
-        <div ref={chatScrollRef} className="flex-1 overflow-hidden chat-area-bg">
+        <div ref={attachChat} className="flex-1 overflow-hidden chat-area-bg"
+          onScrollCapture={event => {
+            const viewport = event.target as HTMLElement;
+            if (viewport.dataset.slot === 'scroll-area-viewport') {
+              nearBottom.current = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop < 90;
+            }
+          }}>
           <ScrollArea className="h-full">
             <div className="flex flex-col">
+              {!messagesLoading && communityCtx.hasMoreMessages && (
+                <Button variant="ghost" size="sm" onClick={loadOlder} disabled={loadingOlder}>
+                  {loadingOlder ? <Loader2 className="size-4 animate-spin" /> : 'Load older messages'}
+                </Button>
+              )}
               {messagesLoading ? (
                 <div className="space-y-0">
                   <MessageSkeleton />
@@ -1998,15 +2110,14 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
             <div className="flex items-end gap-2">
               <div className="flex-1 relative">
                 <textarea
-                  ref={(el) => {
-                    (messageInputRef as React.MutableRefObject<HTMLInputElement | null>).current = el as unknown as HTMLInputElement;
-                  }}
+                  ref={messageInputRef}
+                  readOnly={sending}
                   value={messageInput}
                   onChange={(e) => {
                     if (e.target.value.length <= 2000) setMessageInput(e.target.value);
                   }}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
+                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                       e.preventDefault();
                       handleSendMessage();
                     }
@@ -2050,7 +2161,7 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
                     : 'bg-muted text-muted-foreground/50'
                 )}
                 onClick={handleSendMessage}
-                disabled={!messageInput.trim()}
+                disabled={sending || !messageInput.trim()}
                 onPointerDown={(e) => e.preventDefault()}
               >
                 <Send className={cn(
@@ -2648,6 +2759,7 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
                       size="sm"
                       className="h-7 text-xs"
                       onClick={handleCreateInviteCode}
+                      disabled={creatingInvite}
                     >
                       <Plus className="h-3 w-3 mr-1" />
                       {t('community.settings.newCode')}
@@ -2805,7 +2917,11 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
               <p className="text-xs text-muted-foreground mb-3">
                 {t('community.settings.privacyDesc')}
               </p>
-              <div className="space-y-3">
+              {!communityCtx.privacySettings ? (
+                <button type="button" className="text-sm underline" onClick={() => {
+                  if (selectedCommunityId) void communityCtx.fetchPrivacySettings(selectedCommunityId);
+                }}>Reload privacy settings</button>
+              ) : <div className="space-y-3" inert={privacySaving} aria-busy={privacySaving}>
                 <PrivacyToggle
                   label={t('community.settings.caloriesMacros')}
                   icon={Flame}
@@ -2862,7 +2978,7 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
                   enabled={communityCtx.privacySettings?.share_body_metrics !== 'nobody'}
                   onToggle={(v) => handleUpdatePrivacy('shareBodyMetrics', v)}
                 />
-              </div>
+              </div>}
             </div>
 
             <Separator />
@@ -3290,7 +3406,7 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
             </Button>
             <Button
               onClick={handleJoinCommunity}
-              disabled={inviteCode.length !== 8}
+              disabled={joining || inviteCode.trim().length !== 8}
             >
               <Users className="h-4 w-4 mr-1.5" />
               {t('community.join')}
@@ -3884,8 +4000,8 @@ function PrivacyToggle({
   onToggle: (value: boolean) => void;
 }) {
   return (
-    <div
-      className="flex items-center justify-between gap-3 py-2 cursor-pointer active:opacity-80"
+    <button type="button" role="switch" aria-checked={enabled} aria-label={label}
+      className="w-full text-start flex items-center justify-between gap-3 py-2 cursor-pointer active:opacity-80"
       onClick={() => onToggle(!enabled)}
     >
       <div className="flex items-center gap-3">
@@ -3912,7 +4028,7 @@ function PrivacyToggle({
           transition={{ duration: 0.2 }}
         />
       </div>
-    </div>
+    </button>
   );
 }
 
