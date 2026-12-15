@@ -44,33 +44,50 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "
 // ═══════════════════════════════════════════════════════════════
 import dynamic from 'next/dynamic';
 
+function TabLoading() {
+  const { locale } = useLocale();
+  return (
+    <div role="status" className="mx-auto max-w-xl space-y-4 p-5">
+      <span className="sr-only">{locale === 'fr' ? 'Chargement…' : locale === 'ar' ? 'جارٍ التحميل…' : 'Loading…'}</span>
+      <div aria-hidden="true" className="space-y-4 motion-safe:animate-pulse">
+        <div className="h-7 w-2/5 rounded-lg bg-muted" />
+        <div className="h-40 rounded-3xl border border-border bg-muted/60" />
+        <div className="grid grid-cols-2 gap-3">
+          <div className="h-24 rounded-2xl bg-muted/70" />
+          <div className="h-24 rounded-2xl bg-muted/70" />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 const AnalyticsPage = dynamic(() => import('@/components/fitness/analytics-page').then(m => ({ default: m.AnalyticsPage })), {
   ssr: false,
-  loading: () => <div className="flex items-center justify-center p-8"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div></div>,
+  loading: TabLoading,
 });
 const FoodsPage = dynamic(() => import('@/components/fitness/foods-page').then(m => ({ default: m.FoodsPage })), {
   ssr: false,
-  loading: () => <div className="flex items-center justify-center p-8"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div></div>,
+  loading: TabLoading,
 });
 const WorkoutsPage = dynamic(() => import('@/components/fitness/workouts-page-v2').then(m => ({ default: m.WorkoutsPage })), {
   ssr: false,
-  loading: () => <div className="flex items-center justify-center p-8"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div></div>,
+  loading: TabLoading,
 });
 const ProfilePage = dynamic(() => import('@/components/fitness/profile-page').then(m => ({ default: m.ProfilePage })), {
   ssr: false,
-  loading: () => <div className="flex items-center justify-center p-8"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div></div>,
+  loading: TabLoading,
 });
 const CommunityPage = dynamic(() => import('@/components/community/community-page').then(m => ({ default: m.default })), {
   ssr: false,
-  loading: () => <div className="flex items-center justify-center p-8"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div></div>,
+  loading: TabLoading,
 });
 const IronCoach = dynamic(() => import('@/components/iron-coach/iron-coach-chat').then(m => ({ default: m.IronCoach })), {
   ssr: false,
-  loading: () => <div className="flex items-center justify-center p-8"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div></div>,
+  loading: () => null,
 });
 const SettingsSheet = dynamic(() => import('@/components/settings/SettingsPage').then(m => ({ default: m.SettingsPage })), {
   ssr: false,
-  loading: () => <div className="flex items-center justify-center p-8"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div></div>,
+  loading: TabLoading,
 });
 
 // Load code on navigation intent. Avoid prefetching API data already owned by providers.
@@ -332,7 +349,7 @@ try {
 
 function ProgressCompanionHome() {
   const { isAuthenticated, isLoading: authLoading, user: authAccount } = useSupabaseAuth();
-  const { t } = useLocale();
+  const { t, locale: navigationLocale } = useLocale();
   const [mounted, setMounted] = useState(false);
 
   // SPLASH STATE - Initialize properly on client only
@@ -1163,7 +1180,7 @@ function ProgressCompanionHome() {
             <div
               className={cn('tab-panel absolute inset-0 overflow-y-auto', activeTab === 'home' ? 'tab-panel-active' : 'tab-panel-inactive', !isWorkoutTracking && 'pb-[calc(7rem+env(safe-area-inset-bottom,0px))]')}
               role="region"
-              aria-label="Home dashboard"
+              aria-label={t('nav.home')}
               aria-hidden={activeTab !== 'home'}
               inert={activeTab !== 'home'}
             >
@@ -1262,7 +1279,7 @@ function ProgressCompanionHome() {
             <div
               className={cn('tab-panel absolute inset-0 overflow-y-auto', activeTab === 'foods' ? 'tab-panel-active' : 'tab-panel-inactive', !isWorkoutTracking && 'pb-[calc(7rem+env(safe-area-inset-bottom,0px))]')}
               role="region"
-              aria-label="Foods and nutrition tracking"
+              aria-label={t('nav.foods')}
               aria-hidden={activeTab !== 'foods'}
               inert={activeTab !== 'foods'}
             >
@@ -1276,7 +1293,7 @@ function ProgressCompanionHome() {
             <div
               className={cn('tab-panel absolute inset-0 overflow-hidden', activeTab === 'community' ? 'tab-panel-active' : 'tab-panel-inactive')}
               role="region"
-              aria-label="Community"
+              aria-label={t('nav.community')}
               aria-hidden={activeTab !== 'community'}
               inert={activeTab !== 'community'}
             >
@@ -1290,7 +1307,7 @@ function ProgressCompanionHome() {
             <div
               className={cn('tab-panel absolute inset-0 overflow-y-auto', activeTab === 'workouts' ? 'tab-panel-active' : 'tab-panel-inactive', !isWorkoutTracking && 'pb-[calc(7rem+env(safe-area-inset-bottom,0px))]')}
               role="region"
-              aria-label="Workouts and activity tracking"
+              aria-label={t('nav.workouts')}
               aria-hidden={activeTab !== 'workouts'}
               inert={activeTab !== 'workouts'}
             >
@@ -1304,7 +1321,7 @@ function ProgressCompanionHome() {
             <div
               className={cn('tab-panel absolute inset-0 overflow-y-auto', activeTab === 'analytics' ? 'tab-panel-active' : 'tab-panel-inactive', !isWorkoutTracking && 'pb-[calc(7rem+env(safe-area-inset-bottom,0px))]')}
               role="region"
-              aria-label="Analytics and insights"
+              aria-label={t('nav.intelligence')}
               aria-hidden={activeTab !== 'analytics'}
               inert={activeTab !== 'analytics'}
             >
@@ -1318,7 +1335,7 @@ function ProgressCompanionHome() {
             <div
               className={cn('tab-panel absolute inset-0 overflow-y-auto', activeTab === 'profile' ? 'tab-panel-active' : 'tab-panel-inactive', !isWorkoutTracking && 'pb-[calc(7rem+env(safe-area-inset-bottom,0px))]')}
               role="region"
-              aria-label="User profile and settings"
+              aria-label={t('nav.profile')}
               aria-hidden={activeTab !== 'profile'}
               inert={activeTab !== 'profile'}
             >
@@ -1339,12 +1356,7 @@ function ProgressCompanionHome() {
         aria-atomic="true"
         className="sr-only"
       >
-        {activeTab === 'home' && 'Home dashboard loaded'}
-        {activeTab === 'foods' && 'Foods tracking page loaded'}
-        {activeTab === 'community' && 'Community page loaded'}
-        {activeTab === 'workouts' && 'Workouts tracking page loaded'}
-        {activeTab === 'analytics' && 'Analytics page loaded'}
-        {activeTab === 'profile' && 'Profile page loaded'}
+        {tabs.find(tab => tab.id === activeTab)?.label}
       </div>
       
 
@@ -1356,10 +1368,9 @@ function ProgressCompanionHome() {
           className="fixed left-0 right-0 z-40"
           style={{ bottom: 'calc(0.75rem + env(safe-area-inset-bottom, 0px))' }}
           role="navigation"
-          aria-label="Main navigation"
+          aria-label={navigationLocale === 'fr' ? 'Navigation principale' : navigationLocale === 'ar' ? 'التنقل الرئيسي' : 'Main navigation'}
         >
-          <div className="flex justify-center px-2">
-            <div className="inline-flex max-w-full items-center gap-1 rounded-[1.75rem] bg-white/70 dark:bg-white/10 backdrop-blur-2xl border border-white/50 dark:border-white/10 shadow-lg shadow-black/[0.06] dark:shadow-black/30 px-1.5 py-1.5">
+          <div className="app-dock">
               {tabs.map((tab) => {
                 const Icon = tab.icon;
                 const isActive = activeTab === tab.id;
@@ -1371,18 +1382,13 @@ function ProgressCompanionHome() {
                     onFocus={() => warmTab(tab.id)}
                     aria-current={isActive ? "page" : undefined}
                     aria-label={tab.label}
-                    className={cn(
-                      "relative flex items-center justify-center w-12 min-w-0 h-12 rounded-[1.35rem] transition-all duration-300 ease-out btn-press",
-                      isActive
-                        ? "bg-emerald-500/15 dark:bg-emerald-400/15 text-emerald-500 dark:text-emerald-400"
-                        : "text-muted-foreground/40 hover:text-muted-foreground/70 active:scale-92"
-                    )}
+                    title={tab.label}
+                    className="app-dock-button"
                   >
-                    <Icon className="w-[21px] h-[21px]" strokeWidth={isActive ? 2.2 : 1.5} />
+                    <Icon aria-hidden="true" className="w-[21px] h-[21px]" strokeWidth={isActive ? 2.2 : 1.5} />
                   </button>
                 );
               })}
-            </div>
           </div>
         </nav>
       )}

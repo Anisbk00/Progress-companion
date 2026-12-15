@@ -1539,8 +1539,7 @@ body {
    Using opacity + filter gives a smooth depth-like feel
    without the containing-block side effect. */
 .tab-panel {
-  transition: opacity 0.35s cubic-bezier(0.25, 0.1, 0.25, 1);
-  will-change: opacity;
+  transition: opacity 180ms ease-out;
   backface-visibility: hidden;
 }
 .tab-panel-inactive {
@@ -2442,4 +2441,51 @@ body {
   backface-visibility: hidden;
   -webkit-perspective: 1000;
   perspective: 1000;
+}
+
+/* Shared six-item navigation. Keep targets at least 44px on 320px screens. */
+.app-dock {
+  box-sizing: border-box;
+  width: min(342px, calc(100% - 16px));
+  margin-inline: auto;
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 30px;
+  background: var(--card);
+  box-shadow: 0 6px 24px rgb(0 0 0 / 14%);
+}
+.app-dock-button {
+  display: grid;
+  place-items: center;
+  height: 48px;
+  min-width: 0;
+  border-radius: 24px;
+  color: color-mix(in srgb, var(--foreground) 78%, var(--card));
+  transition: background-color 160ms ease, color 160ms ease, transform 120ms ease;
+}
+@media (hover: hover) {
+  .app-dock-button:hover { background: var(--muted); color: var(--foreground); }
+}
+.app-dock-button[aria-current="page"] {
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+.app-dock-button:focus-visible {
+  outline: 2px solid var(--foreground);
+  outline-offset: 1px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .app-dock-button:active { transform: scale(.94); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tab-panel, .app-dock-button, .tab-panel .btn-press {
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+  .tab-panel .animate-pulse, .tab-panel .animate-bounce {
+    animation: none !important;
+  }
 }

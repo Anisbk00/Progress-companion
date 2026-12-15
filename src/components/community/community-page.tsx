@@ -1619,7 +1619,7 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
         <div className="flex-1 overflow-y-auto min-h-0">
           {/* ═══ Community List ═══ */}
           {communities.length === 0 ? (
-            <div className="pb-24">
+            <div className="pb-[calc(6rem+env(safe-area-inset-bottom,0px))]">
               <EmptyState
                 icon={Users}
                 title={t('community.empty_title') || 'No Communities Yet'}
@@ -1743,7 +1743,7 @@ export default function CommunityPage({ onDepthChange }: CommunityPageProps) {
           )}
 
           {/* ═══ Global Rankings — at bottom ═══ */}
-          <div className="pb-24">
+          <div className="pb-[calc(6rem+env(safe-area-inset-bottom,0px))]">
             {renderGlobalRankings()}
           </div>
         </div>
