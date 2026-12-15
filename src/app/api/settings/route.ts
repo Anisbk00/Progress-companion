@@ -108,6 +108,12 @@ function userToDb(updates: Partial<UserSettings>): any {
   return db;
 }
 
+function privateJson(body: unknown, init?: ResponseInit) {
+  const response = NextResponse.json(body, init)
+  response.headers.set('Cache-Control', 'private, no-store')
+  return response
+}
+
 export async function GET(_request: NextRequest) {
   const rateCheck = await withDistributedRateLimit(_request, DISTRIBUTED_RATE_LIMITS.API_READ);
   if (!rateCheck.allowed) return rateCheck.response;
@@ -125,12 +131,12 @@ export async function GET(_request: NextRequest) {
     const { data: notifPrefs } = notifPrefsResult;
 
     if (error && error.code !== 'PGRST116') { // PGRST116 is "No rows found"
-      return NextResponse.json({ error: 'Failed to fetch settings' }, { status: 500 });
+      return privateJson({ error: 'Failed to fetch settings' }, { status: 500 });
     }
 
     // If no settings exist, return defaults
     if (!settings) {
-      return NextResponse.json({ ...DEFAULT_SETTINGS, user_id: user.id });
+      return privateJson({ ...DEFAULT_SETTINGS, user_id: user.id });
     }
 
     // Transform DB row to nested UserSettings
@@ -160,12 +166,12 @@ export async function GET(_request: NextRequest) {
       };
     }
     
-    return NextResponse.json(userSettings);
+    return privateJson(userSettings);
   } catch (err: any) {
     if (err.message === 'UNAUTHORIZED') {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+      return privateJson({ error: 'Unauthorized' }, { status: 401 });
     }
-    return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
+    return privateJson({ error: 'Internal Server Error' }, { status: 500 });
   }
 }
 
@@ -177,19 +183,19 @@ export async function PUT(request: NextRequest) {
     const { supabase, user } = await getSupabaseUser();
     const owner = request.headers.get('x-settings-owner');
     if (owner && owner !== user.id) {
-      return NextResponse.json({ error: 'Session changed' }, { status: 409 });
+      return privateJson({ error: 'Session changed' }, { status: 409 });
     }
     let body: any
     try {
       body = await request.json()
     } catch (e) {
-      return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 })
+      return privateJson({ error: 'Invalid JSON body' }, { status: 400 })
     }
     // Strict Zod validation
     const { UserSettingsUpdateSchema } = await import('@/lib/validation')
     const parseResult = UserSettingsUpdateSchema.safeParse(body)
     if (!parseResult.success) {
-      return NextResponse.json({
+      return privateJson({
         error: 'Invalid input',
         details: parseResult.error.flatten(),
       }, { status: 400 })
@@ -244,7 +250,7 @@ export async function PUT(request: NextRequest) {
     }
 
     if (Object.keys(dbUpdates).length === 0 && customWaterTargetToStore === undefined) {
-        return NextResponse.json({ success: true, message: 'No changes detected or mapped' });
+        return privateJson({ success: true, message: 'No changes detected or mapped' });
     }
 
     let result;
@@ -255,7 +261,7 @@ export async function PUT(request: NextRequest) {
         const providedTimestamp = new Date(versionHeader).getTime()
         // Allow 1-second tolerance for timestamp comparison
         if (Math.abs(existingTimestamp - providedTimestamp) > 1000 && providedTimestamp < existingTimestamp) {
-          return NextResponse.json({
+          return privateJson({
             error: 'Settings were modified by another request',
             code: 'CONFLICT',
             currentVersion: existing.updated_at,
@@ -359,20 +365,20 @@ export async function PUT(request: NextRequest) {
           .upsert(notifPrefs, { onConflict: 'user_id' });
         
         if (notifError) {
-          return NextResponse.json({ error: 'Could not sync notifications' }, { status: 503 });
+          return privateJson({ error: 'Could not sync notifications' }, { status: 503 });
         }
       }
     }
 
     // Return the transformed object so frontend state stays consistent
     // Transform transformed object for response
-    return NextResponse.json(dbToUser(result));
+    return privateJson(dbToUser(result));
 
   } catch (err: any) {
     if (err.message === 'UNAUTHORIZED') {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+      return privateJson({ error: 'Unauthorized' }, { status: 401 });
     }
-    return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
+    return privateJson({ error: 'Internal Server Error' }, { status: 500 });
   }
 }
 

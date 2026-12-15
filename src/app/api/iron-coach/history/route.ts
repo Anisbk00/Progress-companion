@@ -5,11 +5,17 @@ import { getSupabaseUser } from '@/lib/supabase/supabase-data';
  * GET /api/iron-coach/history
  * Load chat history for the current user
  */
+function privateJson(body: unknown, init?: ResponseInit) {
+  const response = NextResponse.json(body, init)
+  response.headers.set('Cache-Control', 'private, no-store')
+  return response
+}
+
 export async function GET(request: NextRequest) {
   try {
     const { user, supabase } = await getSupabaseUser();
     if (!user) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+      return privateJson({ error: 'Unauthorized' }, { status: 401 });
     }
 
     const { searchParams } = new URL(request.url);
@@ -41,7 +47,7 @@ export async function GET(request: NextRequest) {
     }
 
     if (!conversation?.id) {
-      return NextResponse.json({
+      return privateJson({
         conversation: null,
         messages: [],
       });
@@ -57,7 +63,7 @@ export async function GET(request: NextRequest) {
       .limit(limit);
 
     if (msgError) {
-      return NextResponse.json({
+      return privateJson({
         conversation,
         messages: [],
       });
@@ -87,16 +93,16 @@ export async function GET(request: NextRequest) {
       };
     });
 
-    return NextResponse.json({
+    return privateJson({
       conversation,
       messages: parsedMessages,
     });
   } catch (error) {
     // Handle authentication errors specifically
     if (error instanceof Error && error.message === 'UNAUTHORIZED') {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+      return privateJson({ error: 'Unauthorized' }, { status: 401 });
     }
-    return NextResponse.json(
+    return privateJson(
       { error: 'Failed to load chat history' },
       { status: 500 }
     );

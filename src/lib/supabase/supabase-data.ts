@@ -9,12 +9,10 @@
  * @module lib/supabase/supabase-data
  */
 
-import { createServerClient } from '@/lib/supabase/server'
+import { createServerClient, verifyAuthorization } from '@/lib/supabase/server'
 import { headers } from 'next/headers'
-import { createClient as createSupabaseClient } from '@supabase/supabase-js'
 import type { Database } from '@/lib/supabase/database.types'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { SUPABASE_URL, SUPABASE_ANON_KEY } from './config'
 
 // Using 'any' for the Database generic because 30+ tables are missing from
 // database.types.ts, causing all .from() calls to resolve to `never`.
@@ -29,45 +27,9 @@ export type TypedSupabase = SupabaseClient<any>
  * On mobile, the Authorization header is used since cookies don't work cross-origin.
  */
 export async function getSupabaseUser() {
-  // First, try to get user from Authorization header (for mobile/API clients)
-  try {
-    const headersList = await headers()
-    const authHeader = headersList.get('Authorization')
-    
-    if (authHeader?.startsWith('Bearer ')) {
-      const token = authHeader.substring(7)
-      
-      // Create a Supabase client to verify the token
-      const authClient = createSupabaseClient(SUPABASE_URL, SUPABASE_ANON_KEY)
-      const { data: { user }, error } = await authClient.auth.getUser(token)
-      
-      if (user && !error) {
-        // Create a client that carries the Bearer token in the Authorization header
-        // so that RLS policies see auth.uid() correctly.
-        // The cookie-based server client has NO session for Bearer-token requests,
-        // which causes "new row violates row-level security policy" on INSERT.
-        const tokenClient = createSupabaseClient(
-          SUPABASE_URL,
-          SUPABASE_ANON_KEY,
-          {
-            global: {
-              headers: {
-                Authorization: `Bearer ${token}`,
-              },
-            },
-            auth: {
-              autoRefreshToken: false,
-              persistSession: false,
-            },
-          }
-        )
-        return { supabase: tokenClient as TypedSupabase, user }
-      }
-    }
-  } catch (error) {
-    // Fall through to cookie-based auth
-  }
-  
+  const verified = await verifyAuthorization((await headers()).get('Authorization'))
+  if (verified) return { supabase: verified.supabase as TypedSupabase, user: verified.user }
+
   // Fallback to cookie-based auth (for web clients)
   const supabase = (await createServerClient()) as TypedSupabase
   const { data: { user }, error } = await supabase.auth.getUser()

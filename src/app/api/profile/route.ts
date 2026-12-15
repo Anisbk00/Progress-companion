@@ -89,7 +89,7 @@ export async function GET(request: NextRequest) {
         .single()
 
       if (insertErr) {
-        return NextResponse.json({ error: 'Failed to initialize profile', details: insertErr.message }, { status: 500 })
+        return NextResponse.json({ error: 'Failed to initialize profile' }, { status: 500 })
       }
 
       // Also create user_settings
@@ -554,7 +554,7 @@ export async function GET(request: NextRequest) {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     if (msg === 'UNAUTHORIZED') return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    return NextResponse.json({ error: 'Failed to fetch profile', details: msg }, { status: 500 })
+    return NextResponse.json({ error: 'Failed to fetch profile' }, { status: 500 })
   }
 }
 
@@ -819,7 +819,7 @@ export async function PUT(request: NextRequest) {
         )
       }
       
-      return NextResponse.json({ error: rpcResult.message || 'Update failed' }, { status: 500 })
+      return NextResponse.json({ error: 'Update failed' }, { status: 500 })
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -932,7 +932,7 @@ export async function PUT(request: NextRequest) {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
     if (msg === 'UNAUTHORIZED') return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-    return NextResponse.json({ error: 'Failed to update profile', details: msg }, { status: 500 })
+    return NextResponse.json({ error: 'Failed to update profile' }, { status: 500 })
   }
 }
 

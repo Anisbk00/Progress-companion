@@ -9,7 +9,7 @@
 
 import { createServerClient as createSupabaseServerClient } from '@supabase/ssr'
 import { createClient as createSupabaseClient } from '@supabase/supabase-js'
-import { cookies } from 'next/headers'
+import { cookies, headers } from 'next/headers'
 import type { Database } from './database.types'
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from './config'
 import { getServiceRoleKey } from './server-config'
@@ -85,34 +85,26 @@ export async function getServerUser() {
   return user
 }
 
-/**
- * Require authentication - supports both cookies and Authorization headers
- * Throws if not authenticated
- * 
- * @param request - Optional Request object to check Authorization header
- */
+// An explicit credential must never silently select a different cookie account.
+export async function verifyAuthorization(header: string | null) {
+  if (header === null) return null
+  const token = /^Bearer +([^\s,]+)$/i.exec(header)?.[1]
+  if (!token) throw new Error('UNAUTHORIZED')
+
+  const supabase = createSupabaseClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    global: { headers: { Authorization: 'Bearer ' + token } },
+    auth: { autoRefreshToken: false, persistSession: false },
+  })
+  const { data: { user }, error } = await supabase.auth.getUser(token)
+  if (error || !user) throw new Error('UNAUTHORIZED')
+  return { supabase, user }
+}
+
 export async function requireAuth(request?: Request) {
-  // Try Authorization header first (for API testing and external clients)
-  if (request) {
-    const authHeader = request.headers.get('Authorization');
-    if (authHeader?.startsWith('Bearer ')) {
-      const token = authHeader.substring(7);
-      
-      try {
-        // Reuse a shared client for token verification (no need for separate client)
-        const { createClient: createSupabaseClient } = await import('@supabase/supabase-js');
-        const tokenVerifyClient = createSupabaseClient(SUPABASE_URL, SUPABASE_ANON_KEY);
-        const { data: { user }, error } = await tokenVerifyClient.auth.getUser(token);
-        
-        if (user && !error) {
-          return user;
-        }
-      } catch (error) {
-        // Fall through to cookie-based auth
-      }
-    }
-  }
-  
+  const source = request ? request.headers : await headers()
+  const verified = await verifyAuthorization(source.get('Authorization'))
+  if (verified) return verified.user
+
   // Fallback to cookie-based auth for web clients
   const user = await getServerUser()
   
