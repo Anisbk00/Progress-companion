@@ -469,7 +469,7 @@ export function FoodPhotoScanner({
   const totalItemGrams = itemCount > 0 && itemAmounts.length === itemCount
     ? itemAmounts.reduce((sum, g) => sum + Math.max(0, g), 0)
     : 0;
-  const itemRatio = originalServing > 0 && totalItemGrams > 0
+  const itemRatio = originalServing > 0 && itemCount > 0 && itemAmounts.length === itemCount
     ? totalItemGrams / originalServing
     : 1;
 
@@ -485,7 +485,7 @@ export function FoodPhotoScanner({
     fiber: analyzedFood.fiber ? Math.round(analyzedFood.fiber * combinedRatio * 10) / 10 : undefined,
     sugar: analyzedFood.sugar ? Math.round(analyzedFood.sugar * combinedRatio * 10) / 10 : undefined,
     sodium: analyzedFood.sodium ? Math.round(analyzedFood.sodium * combinedRatio * 10) / 10 : undefined,
-    servingSize: effectiveServing,
+    servingSize: effectiveServing * itemRatio,
   } : null;
 
   // Whether this food detection should be blocked from adding
@@ -494,10 +494,11 @@ export function FoodPhotoScanner({
     : false;
 
   const handleAddToMeal = useCallback(async () => {
-    if (!displayFood || !selectedMeal) return;
+    if (!displayFood || !selectedMeal || isAdding || displayFood.servingSize <= 0) return;
     // Block low-confidence detections and unidentified foods
     if (isBlockedFood) return;
 
+    setError(null);
     setIsAdding(true);
     try {
       await onSelectMeal(displayFood, selectedMeal);
@@ -507,7 +508,7 @@ export function FoodPhotoScanner({
     } finally {
       setIsAdding(false);
     }
-  }, [displayFood, selectedMeal, onSelectMeal, onClose, isBlockedFood]);
+  }, [displayFood, selectedMeal, onSelectMeal, onClose, isBlockedFood, isAdding, t]);
 
   const openCamera = useCallback(async () => {
     // Check camera permission before opening camera
@@ -951,9 +952,10 @@ export function FoodPhotoScanner({
               className="p-4 border-t border-border space-y-3 bg-background shrink-0"
               style={{ paddingBottom: 'max(32px, env(safe-area-inset-bottom, 32px))' }}
             >
+              {error && <p role="alert" className="text-center text-sm text-red-500">{error}</p>}
               <Button
                 onClick={handleAddToMeal}
-                disabled={!selectedMeal || isAdding || isBlockedFood || effectiveServing <= 0}
+                disabled={!selectedMeal || isAdding || isBlockedFood || displayFood.servingSize <= 0}
                 className="w-full py-6 rounded-2xl bg-emerald-500 hover:bg-emerald-600 disabled:opacity-50"
               >
                 {isAdding ? (

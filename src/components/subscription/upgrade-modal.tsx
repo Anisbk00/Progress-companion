@@ -71,7 +71,6 @@ const COMPARISON_ROWS: {
   { label: 'Basic analytics', free: true, pro: true, elite: true },
   { label: 'Community access', free: 'Limited', pro: 'Full', elite: 'Full' },
   { label: 'Advanced analytics', free: false, pro: true, elite: true },
-  { label: 'Barcode scanning', free: false, pro: true, elite: true },
   { label: 'Photo food scan', free: false, pro: true, elite: true },
   { label: 'Nutrition intelligence', free: false, pro: true, elite: true },
   { label: 'Premium insights', free: false, pro: true, elite: true },

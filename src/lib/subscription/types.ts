@@ -43,7 +43,6 @@ export interface FeatureAccess {
   aiNutrition: boolean
   aiWorkouts: boolean
   advancedAnalytics: boolean
-  barcodeScanning: boolean
   photoFoodScan: boolean
   bodyComposition: boolean
   experiments: boolean
@@ -138,7 +137,6 @@ export const FREE_TIER_FEATURES: FeatureAccess = {
   aiNutrition: false,
   aiWorkouts: false,
   advancedAnalytics: false,
-  barcodeScanning: false,
   photoFoodScan: false,
   bodyComposition: false,
   experiments: false,
@@ -157,7 +155,6 @@ export const PRO_FEATURES: FeatureAccess = {
   aiNutrition: true,
   aiWorkouts: true,
   advancedAnalytics: true,
-  barcodeScanning: true,
   photoFoodScan: true,
   bodyComposition: true,
   experiments: true,
@@ -176,7 +173,6 @@ export const ELITE_FEATURES: FeatureAccess = {
   aiNutrition: true,
   aiWorkouts: true,
   advancedAnalytics: true,
-  barcodeScanning: true,
   photoFoodScan: true,
   bodyComposition: true,
   experiments: true,

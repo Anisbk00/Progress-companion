@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { localFoodDay, parseGrams, portionRatio, supplementRange } from '../src/lib/food-log-helpers.ts'
+import { localFoodDay, portionRatio, supplementRange } from '../src/lib/food-log-helpers.ts'
 
 test('editing the same portion preserves fractional nutrients', () => {
   for (const grams of [0.5, 37, 125, 250]) {
@@ -10,12 +10,7 @@ test('editing the same portion preserves fractional nutrients', () => {
   assert.equal(160 * portionRatio(125, 100), 200)
 })
 
-test('barcode quantities support decimal commas and reject invalid input', () => {
-  assert.equal(parseGrams(' 12,5 '), 12.5)
-  assert.equal(parseGrams('0.25'), 0.25)
-  for (const value of ['', '0', '-1', 'Infinity', '12g', '1.2.3', '1e99']) {
-    assert.equal(parseGrams(value), 0)
-  }
+test('invalid portions cannot be added', () => {
   assert.equal(portionRatio(3, 0), 0)
   assert.equal(portionRatio(Infinity, 1), 0)
 })

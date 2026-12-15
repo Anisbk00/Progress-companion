@@ -30,7 +30,7 @@ export function useSubscription() {
  * Only re-renders when the subscription (and therefore plan) changes.
  *
  * @example
- * const canScan = useCanAccess('barcode_scanner');
+ * const canScan = useCanAccess('photo_food_scan');
  */
 export function useCanAccess(feature: string): boolean {
   const context = useContext(SubscriptionContext);

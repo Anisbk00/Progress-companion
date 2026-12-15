@@ -34,7 +34,6 @@ const NEVER_CACHE_API = [
   '/api/food-log',
   '/api/food-logs',
   '/api/meals',
-  '/api/barcode-lookup',
   '/api/analyze-food-photo',
   '/api/ai/nutrition',
   '/api/ai/feedback',

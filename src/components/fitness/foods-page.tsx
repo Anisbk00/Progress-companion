@@ -47,9 +47,6 @@ import { useLocale } from "@/lib/i18n/locale-context";
 import { useIsMobile } from "@/hooks/use-mobile";
 import type { AnalyzedFood } from "./food-photo-scanner";
 import { FoodPhotoScanner } from "./food-photo-scanner";
-import { UnifiedFoodScanner } from "./unified-food-scanner";
-import { ScannedFoodQuickAdd } from "./scanned-food-quick-add";
-import type { ScannedFood } from "@/hooks/use-barcode-scanner";
 import { localFoodDay, portionRatio, supplementRange } from "@/lib/food-log-helpers";
 import { toast } from "@/hooks/use-toast";
 import { lockScrollWithPosition } from "@/lib/scroll-lock";
@@ -2167,9 +2164,6 @@ export function FoodsPage() {
   const [selectedFood, setSelectedFood] = useState<Food | null>(null);
   const [selectedMealType, setSelectedMealType] = useState<MealType>(getDefaultMeal());
   const [photoScannerOpen, setPhotoScannerOpen] = useState(false);
-  const [unifiedScannerOpen, setUnifiedScannerOpen] = useState(false);
-  const [scannedFood, setScannedFood] = useState<ScannedFood | null>(null);
-  const [scannedFoodQuickAddOpen, setScannedFoodQuickAddOpen] = useState(false);
   const [historySheetOpen, setHistorySheetOpen] = useState(false);
   const [weeklyHistory, setWeeklyHistory] = useState<DayHistory[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -2223,9 +2217,12 @@ export function FoodsPage() {
 
   // Dispatch custom event so page.tsx can hide the bottom nav during scanning
   useEffect(() => {
-    const isScanning = unifiedScannerOpen || photoScannerOpen;
+    const isScanning = photoScannerOpen;
     window.dispatchEvent(new CustomEvent('food-scanner-state-changed', { detail: { active: isScanning } }));
-  }, [unifiedScannerOpen, photoScannerOpen]);
+    return () => {
+      if (isScanning) window.dispatchEvent(new CustomEvent('food-scanner-state-changed', { detail: { active: false } }));
+    };
+  }, [photoScannerOpen]);
 
   // Fetch supplement logs when date changes
   useEffect(() => {
@@ -2790,65 +2787,31 @@ export function FoodsPage() {
       return;
     }
 
-    try {
-      if (mealType === 'supplements') {
-        await saveScannedSupplement(analyzedFood, analyzedFood.servingSize, analyzedFood.servingUnit);
-      } else {
-        await addFoodEntry({
-          foodId: undefined,
-          foodName: analyzedFood.name,
-          quantity: analyzedFood.servingSize,
-          unit: analyzedFood.servingUnit,
-          calories: analyzedFood.calories,
-          protein: analyzedFood.protein,
-          carbs: analyzedFood.carbs,
-          fat: analyzedFood.fat,
-          fiber: analyzedFood.fiber || 0,
-          sugar: analyzedFood.sugar || 0,
-          sodium: analyzedFood.sodium || 0,
-          source: 'photo',
-          mealType,
-        });
-      }
-    } catch {
-      toast({ title: 'Could not save food. Please try again.', variant: 'destructive' });
-      return;
-    }
-    // Close scanner
-    setPhotoScannerOpen(false);
-    
-    toast({
-      title: `Added to ${mealConfig[mealType].label}`,
-      description: `${analyzedFood.name} - ${analyzedFood.calories} kcal`,
-    });
-  }, [addFoodEntry, mealConfig, t, isViewingToday, saveScannedSupplement]);
-
-  // Handle barcode scan result - Open quick add dialog
-  const handleBarcodeScan = useCallback((food: ScannedFood) => {
-    setScannedFood(food);
-    setScannedFoodQuickAddOpen(true);
-  }, []);
-
-  // Handle barcode scan confirmation - Add to meal
-  const handleBarcodeScanConfirm = useCallback(async (food: ScannedFood, quantity: number, mealType: MealType) => {
-    if (!isViewingToday) return; // Food can only be added for today
     if (mealType === 'supplements') {
-      await saveScannedSupplement(food, quantity, 'g');
+      await saveScannedSupplement(analyzedFood, analyzedFood.servingSize, analyzedFood.servingUnit);
     } else {
-      // Barcode IDs do not reference the user-owned foods table.
       await addFoodEntry({
-        foodName: food.name, quantity, unit: 'g', mealType,
-        calories: food.calories, protein: food.protein, carbs: food.carbs, fat: food.fat,
-        fiber: food.fiber ?? 0, sugar: food.sugar ?? 0, sodium: food.sodium ?? 0,
-        source: 'barcode',
+        foodId: undefined,
+        foodName: analyzedFood.name,
+        quantity: analyzedFood.servingSize,
+        unit: analyzedFood.servingUnit,
+        calories: analyzedFood.calories,
+        protein: analyzedFood.protein,
+        carbs: analyzedFood.carbs,
+        fat: analyzedFood.fat,
+        fiber: analyzedFood.fiber || 0,
+        sugar: analyzedFood.sugar || 0,
+        sodium: analyzedFood.sodium || 0,
+        source: 'photo',
+        mealType,
       });
     }
 
     toast({
       title: `Added to ${mealConfig[mealType].label}`,
-      description: `${food.name} (${quantity}g) - ${food.calories} kcal`,
+      description: `${analyzedFood.name} - ${analyzedFood.calories} kcal`,
     });
-  }, [addFoodEntry, mealConfig, isViewingToday, saveScannedSupplement]);
+  }, [addFoodEntry, mealConfig, t, isViewingToday, saveScannedSupplement]);
 
   const handleAddWater = useCallback(async (ml: number) => {
     await addWater(ml);
@@ -2966,7 +2929,7 @@ export function FoodsPage() {
         mealType={selectedMealType}
         onOpenScanner={() => {
           setSearchSheetOpen(false);
-          setUnifiedScannerOpen(true);
+          setPhotoScannerOpen(true);
         }}
         t={t as any}
         locale={locale}
@@ -2988,32 +2951,14 @@ export function FoodsPage() {
         locale={locale}
       />
 
-      {/* Unified Food Scanner (Barcode + Photo) */}
-      <UnifiedFoodScanner
-        open={unifiedScannerOpen}
-        onClose={() => setUnifiedScannerOpen(false)}
-        onBarcodeScan={handleBarcodeScan}
-        onPhotoScan={handleFoodPhotoScan as any}
-      />
-
-      {/* Scanned Food Quick Add Dialog */}
-      <ScannedFoodQuickAdd
-        open={scannedFoodQuickAddOpen}
-        onClose={() => {
-          setScannedFoodQuickAddOpen(false);
-          setScannedFood(null);
-        }}
-        food={scannedFood}
-        mealType={selectedMealType}
-        onConfirm={handleBarcodeScanConfirm}
-      />
-
-      {/* Food Photo Scanner (Legacy - keeping for backward compatibility) */}
-      <FoodPhotoScanner
-        open={photoScannerOpen}
-        onClose={() => setPhotoScannerOpen(false)}
-        onSelectMeal={handleFoodPhotoScan}
-      />
+      {photoScannerOpen && createPortal(
+        <FoodPhotoScanner
+          open
+          onClose={() => setPhotoScannerOpen(false)}
+          onSelectMeal={handleFoodPhotoScan}
+        />,
+        document.body
+      )}
 
       {/* History Sheet - iOS-style weekly history */}
       <HistorySheet

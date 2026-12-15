@@ -10,13 +10,6 @@ export function supplementRange(day: string): string {
     '&endDate=' + end.toISOString().slice(0, 10)
 }
 
-export function parseGrams(value: string): number {
-  const text = value.trim().replace(',', '.')
-  if (!/^\d*\.?\d+$/.test(text)) return 0
-  const grams = Number(text)
-  return Number.isFinite(grams) && grams > 0 ? grams : 0
-}
-
 // Existing entries contain totals for the logged portion. Catalog foods use 100g.
 export function portionRatio(quantity: number, basis: number): number {
   if (!Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(basis) || basis <= 0) return 0
