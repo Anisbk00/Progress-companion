@@ -1,4 +1,4 @@
-import { estimatedMax, localDay, nextSessions } from '@/lib/iron-coach/training-summary';
+import { estimatedMax, localDay, nextSessions, readTrainingHistory } from '@/lib/iron-coach/training-summary';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSupabaseUser } from '@/lib/supabase/supabase-data';
 
@@ -235,19 +235,7 @@ export async function GET(request: NextRequest) {
     let { data: logs, error } = await loadWeek();
 
     if (error) {
-      // Table might not exist yet — attempt auto-migration
-      if (error.message?.includes('does not exist') || error.code === '42P01') {
-        const migrated = await ensureTableExists();
-        if (migrated) {
-          // Retry the query after migration
-          const retry = await loadWeek();
-          logs = retry.data;
-          error = retry.error;
-        }
-      }
-      if (error) {
-        return NextResponse.json({ error: 'Progress unavailable' }, { status: 503 });
-      }
+      return NextResponse.json({ error: 'Progress unavailable' }, { status: 503 });
     }
 
     // Calculate aggregate stats
@@ -259,10 +247,7 @@ export async function GET(request: NextRequest) {
       sb.from('weight_progress_logs').select('*').eq('user_id', user.id).eq('is_pr', true)
         .order('logged_at', { ascending: false }).limit(10),
       logs?.length && from && until && from <= now && now < until
-        ? sb.from('weight_progress_logs')
-          .select('exercise_name,weight_kg,sets,reps,rpe,effort_level,logged_at')
-          .eq('user_id', user.id).gte('logged_at', new Date(now.getTime() - 30 * 86400000).toISOString())
-          .lte('logged_at', now.toISOString()).order('logged_at', { ascending: false }).limit(500)
+        ? readTrainingHistory(sb, user.id, 'weight_progress_logs', day, now).catch(() => ({ data: [] }))
         : Promise.resolve({ data: [] }),
     ]);
     const suggestions = nextSessions(history.data || [], day, day(now.toISOString()));
@@ -270,7 +255,8 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({
       logs: (logs || []).map((log: any) => ({
         ...log,
-        nextSession: suggestions.get(log.exercise_name.trim().replace(/\s+/g, ' ').toLowerCase()),
+        nextSession: Date.parse(log.logged_at) <= now.getTime()
+          ? suggestions.get(log.exercise_name.trim().replace(/\s+/g, ' ').toLowerCase()) : undefined,
       })),
       stats,
       prs: prs || [],

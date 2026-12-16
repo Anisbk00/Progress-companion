@@ -14,21 +14,64 @@ export function localDay(zone: unknown) {
   return (value: string) => calendar.format(new Date(value));
 }
 
+const DAY = 86400000;
+const HISTORY_DAYS = 30;
+const FRESH_DAYS = 14;
+
+function ageInDays(value: string, date: (value: string) => string, today: string) {
+  if (!Number.isFinite(Date.parse(value))) return Infinity;
+  return (Date.parse(today) - Date.parse(date(value))) / DAY;
+}
+
+// Bound the database read in UTC, then trim to calendar dates in the user's zone.
+// The extra day covers the clock change at a daylight-saving boundary.
+export async function readTrainingHistory(
+  sb: any, userId: string, table: 'workouts' | 'weight_progress_logs',
+  date: (value: string) => string, now: Date,
+) {
+  const field = table === 'workouts' ? 'started_at' : 'logged_at';
+  const columns = table === 'workouts' ? '*'
+    : 'id,exercise_name,weight_kg,max_weight_kg,sets,reps,rpe,effort_level,logged_at,is_pr,pr_type';
+  const today = date(now.toISOString());
+  const since = new Date(now.getTime() - (HISTORY_DAYS + 1) * DAY).toISOString();
+  const rows: any[] = [];
+  const pageSize = 500;
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await sb.from(table).select(columns).eq('user_id', userId)
+      .gte(field, since).lte(field, now.toISOString())
+      .order(field, { ascending: false }).order('id', { ascending: false })
+      .range(offset, offset + pageSize - 1);
+    if (error || !Array.isArray(data)) throw new Error('Training history unavailable');
+    for (const row of data) {
+      const stamp = row[field];
+      const age = ageInDays(stamp, date, today);
+      if (age >= 0 && age < HISTORY_DAYS && Date.parse(stamp) <= now.getTime()) rows.push(row);
+    }
+    if (data.length < pageSize) return { data: rows };
+  }
+}
+
 // Rows are scoped to this user and ordered newest first.
 export function trainingSummary(workouts: {started_at: string}[], logs: Lift[], date: (value: string) => string, today: string) {
   const suggestions = nextSessions(logs, date, today);
-  const days = new Set(workouts.map(w => date(w.started_at)));
+  const days = new Set(workouts.filter(w => {
+    const age = ageInDays(w.started_at, date, today);
+    return age >= 0 && age < HISTORY_DAYS;
+  }).map(w => date(w.started_at)));
   const lifts = new Map<string, {
     exercise: string; latestKg: number; reps: number; sets: number; date: string;
     bestKg: number; record: string | null;
   }>();
-  for (const log of logs) {
+  for (const log of [...logs].sort((a, b) => Date.parse(b.logged_at) - Date.parse(a.logged_at))) {
+    const age = ageInDays(log.logged_at, date, today);
+    if (!(age >= 0 && age < HISTORY_DAYS)) continue;
     const exercise = log.exercise_name?.trim().replace(/\s+/g, ' ').slice(0, 100);
     const kg = Number(log.weight_kg);
     if (!exercise || !(kg > 0 && kg <= 2000)) continue;
     const day = date(log.logged_at);
     days.add(day);
     const key = exercise.toLowerCase();
+    if (!suggestions.has(key)) continue;
     const lift = lifts.get(key) ?? {
       exercise, latestKg: kg, reps: log.reps, sets: log.sets, date: day, bestKg: kg, record: null,
     };
@@ -70,8 +113,8 @@ export function nextSessions(logs: Lift[], date: (value: string) => string, toda
   for (const log of logs) {
     const key = log.exercise_name?.trim().replace(/\s+/g, ' ').toLowerCase();
     if (!key || !Number.isFinite(Date.parse(log.logged_at))) continue;
-    const age = (Date.parse(today) - Date.parse(date(log.logged_at))) / 86400000;
-    if (age < 0 || age >= 30) continue;
+    const age = ageInDays(log.logged_at, date, today);
+    if (age < 0 || age >= HISTORY_DAYS) continue;
     const group = groups.get(key) ?? [];
     group.push(log);
     groups.set(key, group);
@@ -86,8 +129,8 @@ export function nextSessions(logs: Lift[], date: (value: string) => string, toda
     if (!(kg > 0 && kg <= 2000) || !Number.isInteger(sets) || sets < 1 || sets > 10 ||
         !Number.isInteger(reps) || reps < 2 || reps > 30) continue;
     const latestDay = date(last.logged_at);
-    if (Date.parse(today) - Date.parse(latestDay) > 14 * 86400000) continue;
-    const prior = group.find(row => date(row.logged_at) !== latestDay);
+    if (ageInDays(last.logged_at, date, today) > FRESH_DAYS) continue;
+    const prior = group.find(row => date(row.logged_at) !== latestDay && ageInDays(row.logged_at, date, today) <= FRESH_DAYS);
     const target: NextSession = { kg, sets, reps, reason: 'repeat' };
     const recent = group.filter(row => date(row.logged_at) === latestDay);
     if (recent.some(row => effort(row) === 'high')) {
