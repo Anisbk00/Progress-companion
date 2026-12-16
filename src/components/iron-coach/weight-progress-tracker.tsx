@@ -30,7 +30,19 @@ import { format, subWeeks, addWeeks, startOfWeek, endOfWeek, getISOWeek, getISOW
 // Types
 // ═══════════════════════════════════════════════════════════════
 
+import type { NextSession } from '@/lib/iron-coach/training-summary';
+
+const reasons = {
+  repeat: ['Repeat to establish a baseline.', 'Répète cette séance pour confirmer ton niveau.', 'كرّر التمرين لتحديد مستواك.'],
+  effort: ['Log effort to guide the next adjustment.', 'Note ton effort pour ajuster la prochaine séance.', 'سجّل مستوى الجهد لتعديل الحصة القادمة.'],
+  recover: ['High effort last time. Reduce volume.', 'Effort très élevé. Réduis le volume.', 'كان الجهد مرتفعًا. خفّض حجم التمرين.'],
+  hold: ['Keep this load after a hard session.', 'Garde cette charge après une séance difficile.', 'حافظ على الوزن بعد حصة صعبة.'],
+  reps: ['Two manageable sessions. Try one more rep per set.', 'Deux séances maîtrisées. Essaie une répétition de plus par série.', 'بعد حصتين مريحتين، جرّب تكرارًا إضافيًا لكل مجموعة.'],
+  load: ['Two manageable sessions at 12 reps. Round down if needed.', 'Deux séances maîtrisées à 12 répétitions. Arrondis la charge vers le bas si nécessaire.', 'بعد حصتين من 12 تكرارًا، اختر وزنًا أقل عند الحاجة.'],
+};
+
 interface WeightLog {
+  nextSession?: NextSession;
   id: string;
   exercise_name: string;
   muscle_group: string;
@@ -126,7 +138,7 @@ const DEFAULT_LOG = {
   reps: "1",
   sets: "1",
   rpe: "",
-  effortLevel: "hard" as string | null,
+  effortLevel: null as string | null,
   restSeconds: "90",
   notes: "",
 };
@@ -279,6 +291,7 @@ export function WeightProgressTracker({ theme, active = true }: WeightProgressTr
     setPrs([]);
     const params = new URLSearchParams({
       from: currentWeekStart.toISOString(),
+      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       until: addWeeks(currentWeekStart, 1).toISOString(),
     });
     if (activeMuscleFilter) params.set("muscleGroup", activeMuscleFilter);
@@ -467,9 +480,9 @@ export function WeightProgressTracker({ theme, active = true }: WeightProgressTr
 
   // Group logs by exercise for this week
   const groupedByExercise = useMemo(() => {
-    const groups: Record<string, WeightLog[]> = {};
+    const groups: Record<string, WeightLog[]> = Object.create(null);
     logs.forEach((l) => {
-      const key = l.exercise_name.toLowerCase();
+      const key = l.exercise_name.trim().replace(/\s+/g, ' ').toLowerCase();
       if (!groups[key]) groups[key] = [];
       groups[key].push(l);
     });
@@ -478,9 +491,9 @@ export function WeightProgressTracker({ theme, active = true }: WeightProgressTr
 
   // Get exercise history for sparklines (all time, per exercise)
   const exerciseHistory = useMemo(() => {
-    const hist: Record<string, number[]> = {};
+    const hist: Record<string, number[]> = Object.create(null);
     logs.forEach((l) => {
-      const key = l.exercise_name.toLowerCase();
+      const key = l.exercise_name.trim().replace(/\s+/g, ' ').toLowerCase();
       if (!hist[key]) hist[key] = [];
       const w = l.max_weight_kg || l.weight_kg;
       hist[key].push(parseFloat(w.toFixed(1)));
@@ -673,6 +686,8 @@ export function WeightProgressTracker({ theme, active = true }: WeightProgressTr
           <div className="space-y-3">
             {Object.entries(groupedByExercise).map(([key, exerciseLogs]) => {
               const first = exerciseLogs[0];
+              const next = isCurrentWeek && first.nextSession;
+              const language = locale === 'fr' ? 1 : locale === 'ar' ? 2 : 0;
               const mg = MUSCLE_GROUPS.find((m) => m.value === first.muscle_group);
               const histValues = exerciseHistory[key] || [];
               const maxWeight = Math.max(...exerciseLogs.map((l) => l.max_weight_kg || l.weight_kg));
@@ -706,6 +721,16 @@ export function WeightProgressTracker({ theme, active = true }: WeightProgressTr
                       <MiniSparkline values={histValues} color={theme === "gymbro" ? "#f87171" : theme === "gymgirl" ? "#db2777" : "#6d28d9"} />
                     )}
                   </div>
+
+                  {next && (
+                    <div className="mx-3 mb-3 rounded-xl bg-primary/10 px-3 py-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-1 text-sm font-semibold">
+                        <span>{['Next session', 'Prochaine séance', 'الحصة القادمة'][language]}</span>
+                        <bdi dir="ltr" className="tabular-nums">{next.kg} kg · {next.sets} × {next.reps}</bdi>
+                      </div>
+                      <p className="mt-1 text-xs leading-relaxed text-foreground/80">{reasons[next.reason][language]}</p>
+                    </div>
+                  )}
 
                   {/* Best Stats Row */}
                   <div className="flex border-t border-border/30">

@@ -1,4 +1,5 @@
 type Lift = {
+  rpe?: number | null; effort_level?: string | null;
   exercise_name: string; weight_kg: number; max_weight_kg?: number | null;
   reps: number; sets: number; logged_at: string; is_pr?: boolean; pr_type?: string;
 }
@@ -15,6 +16,7 @@ export function localDay(zone: unknown) {
 
 // Rows are scoped to this user and ordered newest first.
 export function trainingSummary(workouts: {started_at: string}[], logs: Lift[], date: (value: string) => string, today: string) {
+  const suggestions = nextSessions(logs, date, today);
   const days = new Set(workouts.map(w => date(w.started_at)));
   const lifts = new Map<string, {
     exercise: string; latestKg: number; reps: number; sets: number; date: string;
@@ -40,10 +42,74 @@ export function trainingSummary(workouts: {started_at: string}[], logs: Lift[], 
   const recent = elapsed.filter(n => n < 7).length;
   const frequency = Math.round(elapsed.length * 7 / 3) / 10;
   const planned = elapsed.length ? Math.max(1, Math.min(6, Math.round(frequency))) : 3;
-  return { recent, frequency, planned, days: elapsed.length, lifts: [...lifts.values()].slice(0, 12) };
+  return { recent, frequency, planned, days: elapsed.length, lifts: [...lifts.entries()].slice(0, 12).map(([key, lift]) => ({ ...lift, nextSession: suggestions.get(key) })) };
 }
 
 export function estimatedMax(weight: number, reps: number) {
   if (reps === 1) return weight;
   return reps > 1 && reps <= 30 ? Number((weight * (1 + reps / 30)).toFixed(2)) : null;
+}
+
+export type NextSession = {
+  kg: number; sets: number; reps: number;
+  reason: 'repeat' | 'effort' | 'recover' | 'reps' | 'load' | 'hold';
+};
+
+function effort(log: Lift) {
+  const score = Number(log.rpe);
+  const level = log.effort_level;
+  if (level === 'failure' || level === 'max' || score >= 9) return 'high';
+  if (level === 'hard' || score >= 8) return 'hold';
+  if ((score >= 1 && score <= 7) || level === 'easy' || level === 'moderate') return 'ready';
+  return 'unknown';
+}
+
+// Use working loads only. Multiple entries on the same local date count as one session.
+export function nextSessions(logs: Lift[], date: (value: string) => string, today: string) {
+  const groups = new Map<string, Lift[]>();
+  for (const log of logs) {
+    const key = log.exercise_name?.trim().replace(/\s+/g, ' ').toLowerCase();
+    if (!key || !Number.isFinite(Date.parse(log.logged_at))) continue;
+    const age = (Date.parse(today) - Date.parse(date(log.logged_at))) / 86400000;
+    if (age < 0 || age >= 30) continue;
+    const group = groups.get(key) ?? [];
+    group.push(log);
+    groups.set(key, group);
+  }
+  const result = new Map<string, NextSession>();
+  for (const [key, group] of groups) {
+    group.sort((a,b) => Date.parse(b.logged_at) - Date.parse(a.logged_at));
+    const last = group[0];
+    const kg = Number(last.weight_kg);
+    const sets = Number(last.sets);
+    const reps = Number(last.reps);
+    if (!(kg > 0 && kg <= 2000) || !Number.isInteger(sets) || sets < 1 || sets > 10 ||
+        !Number.isInteger(reps) || reps < 2 || reps > 30) continue;
+    const latestDay = date(last.logged_at);
+    if (Date.parse(today) - Date.parse(latestDay) > 14 * 86400000) continue;
+    const prior = group.find(row => date(row.logged_at) !== latestDay);
+    const target: NextSession = { kg, sets, reps, reason: 'repeat' };
+    const recent = group.filter(row => date(row.logged_at) === latestDay);
+    if (recent.some(row => effort(row) === 'high')) {
+      if (sets > 1) target.sets--;
+      else target.reps--;
+      target.reason = 'recover';
+    } else if (recent.some(row => effort(row) === 'unknown')) {
+      target.reason = 'effort';
+    } else if (recent.some(row => effort(row) === 'hold')) {
+      target.reason = 'hold';
+    } else if (prior && Number(prior.weight_kg) === kg && Number(prior.sets) === sets &&
+        Number(prior.reps) === reps && group.every(row => date(row.logged_at) !== date(prior.logged_at) || effort(row) === 'ready')) {
+      if (reps >= 6 && reps < 12) {
+        target.reps++;
+        target.reason = 'reps';
+      } else if (reps === 12 && kg >= 10 && kg <= 1997.5) {
+        target.kg = Number((kg + Math.min(2.5, Math.floor(kg / 10) * 0.5)).toFixed(2));
+        target.reps = 10;
+        target.reason = 'load';
+      }
+    }
+    result.set(key, target);
+  }
+  return result;
 }
