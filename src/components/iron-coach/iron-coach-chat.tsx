@@ -16,7 +16,7 @@
 
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
-import { startOfWeek, format } from 'date-fns';
+
 import { motion, AnimatePresence } from 'framer-motion';
 import { Send, X, Sparkles, Zap, Dumbbell, Target, Utensils, Cpu, Crown, Loader2, Trash2, MoreVertical, CalendarDays, MessageSquare, RefreshCw, AlertTriangle, TrendingUp, ChevronUp } from 'lucide-react';
 import { cn } from '@/lib/utils';
@@ -736,7 +736,7 @@ function AccountCoach({ className, hideFab }: IronCoachProps) {
   const [confirmModalType, setConfirmModalType] = useState<'clear' | 'update'>('clear');
   const menuButtonRef = useRef<HTMLDivElement>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
-  const plannerRef = useRef<{ regeneratePlan: () => void } | null>(null);
+
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -951,79 +951,10 @@ function AccountCoach({ className, hideFab }: IronCoachProps) {
     }
   }, [historyLoaded, isClearing, t]);
 
-  // Update plan - actual execution
-  const handleUpdatePlan = useCallback(async () => {
-    setIsClearing(true);
-    
-    try {
-      const currentWeekStart = startOfWeek(new Date(), { weekStartsOn: 1 });
-      const weekStartStr = format(currentWeekStart, 'yyyy-MM-dd');
-
-      const response = await apiFetch(`/api/iron-coach/weekly-planner?week_start=${weekStartStr}`, {
-        method: 'POST',
-        body: JSON.stringify({ force_regenerate: true }),
-      });
-
-      if (!response.ok) {
-        const errBody = await response.json().catch(() => ({}));
-        if (errBody.error === 'generation_limit' || errBody.error === 'regeneration_limit') {
-          // Weekly generation limit reached — show toast and stop
-          try {
-            const { toast } = await import('@/hooks/use-toast');
-            toast({
-              title: 'Weekly Limit Reached',
-              description: errBody.message || `You've used all 2 plan generations this week. A fresh plan will be available next Monday.`,
-              variant: 'destructive',
-            });
-          } catch { /* toast unavailable */ }
-          return;
-        }
-        throw new Error(errBody.error || 'Failed to generate plan');
-      }
-
-      // The server returns a streaming (ndjson) response for new plan generation.
-      // We just need to consume it to ensure the server completes DB save.
-      // The WeeklyPlanner component will refetch the cached plan when mounted.
-      const contentType = response.headers.get('content-type') || '';
-      if (contentType.includes('ndjson') || contentType.includes('stream') || !contentType.includes('json')) {
-        // Streaming response — consume the stream silently
-        if (response.body) {
-          const reader = response.body.getReader();
-          try {
-            while (true) {
-              const { done } = await reader.read();
-              if (done) break;
-            }
-          } finally {
-            reader.releaseLock();
-          }
-        }
-      } else {
-        // Regular JSON response (cached plan returned instead of generating new)
-        const data = await response.json();
-      }
-
-      // Show success toast
-      try {
-        const { toast } = await import('@/hooks/use-toast');
-        toast({
-          title: 'Plan Updated',
-          description: 'Your weekly plan has been regenerated. Open the Planner tab to view it.',
-        });
-      } catch { /* toast unavailable */ }
-    } catch (err) {
-      try {
-        const { toast } = await import('@/hooks/use-toast');
-        toast({
-          title: 'Update Failed',
-          description: 'Could not regenerate your plan. Try again later.',
-          variant: 'destructive',
-        });
-      } catch { /* toast unavailable */ }
-    } finally {
-      setIsClearing(false);
-      setShowConfirmModal(false);
-    }
+  const handleUpdatePlan = useCallback(() => {
+    setShowConfirmModal(false);
+    setVisitedPlanner(true);
+    setActiveTab('planner');
   }, []);
 
   // Handle modal confirm based on type

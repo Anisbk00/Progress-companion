@@ -1,3 +1,4 @@
+import { applyOptions, parseOptions, preferencePrompt, suggestPlan } from '@/lib/iron-coach/plan-options';
 import { localDay, trainingSummary, readTrainingHistory } from '@/lib/iron-coach/training-summary';
 import { completion, tokens, hasTextProvider } from '@/lib/ai/providers';
 import { NextRequest, NextResponse } from 'next/server';
@@ -663,7 +664,7 @@ function enforcePersonalizedTargets(
       }
 
       // If meals had no macros at all (AI returned just food names), distribute evenly
-      if (mealCalSum === 0 && mealPSum === 0) {
+      if (!plan.preferences && mealCalSum === 0 && mealPSum === 0) {
         const mealCount = day.nutrition.meals.length;
         const calPerMeal = Math.round(targets.daily_calories / mealCount);
         const pPerMeal = Math.round(targets.daily_protein / mealCount);
@@ -2287,7 +2288,11 @@ export async function POST(request: NextRequest) {
     // Parse request body
     const body = await request.json().catch(() => ({}));
     const forceRegenerate = body.force_regenerate || false;
-    const specificGoal = body.goal || null;
+    const options = parseOptions(body.preferences);
+    if (body.preferences !== undefined && !options) {
+      return NextResponse.json({ error: 'Invalid plan preferences' }, { status: 400 });
+    }
+    const specificGoal = options?.goal || body.goal || null;
 
     // Calculate week dates — use week_start query param if provided, else current week (Monday)
     const url = new URL(request.url);
@@ -2390,6 +2395,8 @@ export async function POST(request: NextRequest) {
       userData.profile.primary_goal = specificGoal;
     }
 
+    if (options) userData.evidence.planned = options.days.length;
+
     // Build AI prompts
     const { systemPrompt, userPrompt } = buildPrecisionWeeklyPlanPrompt(
       userData, 
@@ -2409,7 +2416,7 @@ export async function POST(request: NextRequest) {
     }
 
     // ═══ AI PLAN GENERATION (STREAMING — works on Vercel Hobby) ═══
-    if (!hasTextProvider()) {
+    if (!hasTextProvider() && !options) {
       return NextResponse.json({
         success: false,
         error: 'ai_generation_failed',
@@ -2436,7 +2443,7 @@ export async function POST(request: NextRequest) {
     const capturedForceRegenerate = forceRegenerate;
     const capturedRegenerationsRemaining = generationsRemaining;
     const capturedCurrentGenerationCount = currentGenerationCount;
-    const capturedSystemPrompt = systemPrompt;
+    const capturedSystemPrompt = options ? systemPrompt + '\n' + preferencePrompt(options) : systemPrompt;
     const capturedUserPrompt = userPrompt;
     const capturedUserData = userData;
     
@@ -2450,7 +2457,7 @@ export async function POST(request: NextRequest) {
           send(controller, { type: 'status', message: 'Connecting to AI...' });
           
           // STRATEGY 1: Shared AI streaming
-          {
+          if (hasTextProvider()) {
             send(controller, { type: 'status', message: 'AI is crafting your plan... 🔥' });
             
             const streamResult = await streamPlan(
@@ -2480,13 +2487,13 @@ export async function POST(request: NextRequest) {
             }
           }
           
-          // STRATEGY 2: Template fallback
+          const template = generateFallbackPlan(capturedUserData, capturedWeekStartStr, capturedWeekEndStr);
           if (!plan) {
-            // AI errors logged internally
-            plan = generateFallbackPlan(capturedUserData, capturedWeekStartStr, capturedWeekEndStr);
+            plan = template;
             generationSource = 'template';
           }
-          
+          if (options) plan = applyOptions(plan, template, options);
+
           // Save to DB (including template fallback — persists across sessions)
           // Store generation_count inside plan_data JSONB for accurate weekly limit tracking
           plan.generation_count = capturedCurrentGenerationCount + 1;
@@ -2509,9 +2516,12 @@ export async function POST(request: NextRequest) {
               }, {
                 onConflict: 'user_id,week_start_date',
               });
-          } catch (dbError) {
+            if (saveResult.error) throw saveResult.error;
+          } catch {
+            send(controller, {type:'error', message:'Unable to save plan'});
+            return;
           }
-          
+
           // Send final result — enforce user's personalized nutrition targets
           const enforcedPlan = enforcePersonalizedTargets(plan, {
             daily_calories: capturedUserData.targets.daily_calories,
@@ -2589,7 +2599,7 @@ export async function GET(request: NextRequest) {
     } else {
       const today = new Date();
       weekStart = new Date(today);
-      weekStart.setDate(today.getDate() - today.getDay() + 1 + (weekOffset * 7));
+      weekStart.setDate(today.getDate() - (today.getDay() + 6) % 7 + (weekOffset * 7));
     }
     const weekEnd = new Date(weekStart);
     weekEnd.setDate(weekStart.getDate() + 6);
@@ -2624,6 +2634,21 @@ export async function GET(request: NextRequest) {
       generationsRemaining = Math.max(0, MAX_WEEKLY_GENERATIONS - currentCount);
     } catch { /* ignore */ }
 
+    let suggested;
+    if (url.searchParams.get('setup') === '1') {
+      const now = new Date();
+      const day = localDay(url.searchParams.get('timeZone'));
+      const [profile, workouts, lifts] = await Promise.all([
+        sb.from('user_profiles').select('primary_goal').eq('user_id',user.id).maybeSingle(),
+        readTrainingHistory(sb,user.id,'workouts',day,now).catch(()=>({data:[]})),
+        readTrainingHistory(sb,user.id,'weight_progress_logs',day,now).catch(()=>({data:[]})),
+      ]);
+      const history = trainingSummary(workouts.data,lifts.data,day,day(now.toISOString()));
+      const lengths = workouts.data.map((w:any)=>Number(w.duration_minutes)).filter((n:number)=>n>0 && n<=180);
+      const average = lengths.length ? lengths.reduce((a:number,b:number)=>a+b,0)/lengths.length : 45;
+      suggested = suggestPlan(profile.data?.primary_goal || '', history.planned, average);
+    }
+
     // Fetch completion data
     const { data: completions } = await sb
       .from('daily_plan_completions')
@@ -2634,6 +2659,7 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json({
       success: true,
+      suggested,
       plan: await (async () => {
         // Enforce user's actual personalized targets on any returned plan
         const planData = plan?.plan_data || null;

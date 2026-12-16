@@ -7,6 +7,8 @@
  * with theme support (dark, light, gymbro, gymgirl).
  */
 
+import { PlanSetup } from './plan-setup';
+import { parseOptions, suggestPlan, type PlanOptions } from '@/lib/iron-coach/plan-options';
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { 
@@ -61,6 +63,7 @@ interface Meal {
 }
 
 interface Workout {
+  cardio_minutes?: number;
   focus: string;
   duration_minutes: number;
   estimated_calories_burned: number;
@@ -93,6 +96,7 @@ interface DailyPlan {
 }
 
 interface WeeklyPlan {
+  preferences?: PlanOptions;
   week_start: string;
   week_end: string;
   plan_confidence: number;
@@ -450,6 +454,8 @@ export function WeeklyPlanner({ theme: propTheme }: WeeklyPlannerProps) {
   const styles = useMemo(() => getThemeStyles(theme), [theme]);
   const { t, locale, formatDateShort } = useLocale();
   
+  const [editing, setEditing] = useState(false);
+  const [suggested, setSuggested] = useState<PlanOptions>(()=>suggestPlan());
   const [plan, setPlan] = useState<WeeklyPlan | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isRegenerating, setIsRegenerating] = useState(false);
@@ -473,20 +479,23 @@ export function WeeklyPlanner({ theme: propTheme }: WeeklyPlannerProps) {
   const goToday = useCallback(() => setCurrentWeekStart(startOfWeek(new Date(), { weekStartsOn: 1 })), []);
 
   const pending = useRef<AbortController | null>(null);
-  const loadPlan = useCallback(async (forceRegenerate = false) => {
+  const loadPlan = useCallback(async (forceRegenerate = false, preferences?: PlanOptions) => {
     pending.current?.abort();
     const controller = new AbortController();
     pending.current = controller;
     const { signal } = controller;
     const week = format(currentWeekStart, 'yyyy-MM-dd');
     const history = week !== format(startOfWeek(new Date(), { weekStartsOn: 1 }), 'yyyy-MM-dd');
-    const url = '/api/iron-coach/weekly-planner?week_start=' + week;
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const url = '/api/iron-coach/weekly-planner?week_start=' + week +
+      (history || preferences ? '' : '&setup=1&timeZone=' + encodeURIComponent(zone));
     setError(null);
     setErrorMessage(null);
     setToastMessage(null);
-    setIsRegenerating(forceRegenerate);
-    setIsLoading(!forceRegenerate);
-    if (!forceRegenerate) {
+    setIsRegenerating(!!preferences);
+    setIsLoading(!preferences);
+    if (!preferences) {
+      setEditing(false);
       setPlan(null);
       setSelectedDayIndex(0);
     }
@@ -495,6 +504,7 @@ export function WeeklyPlanner({ theme: propTheme }: WeeklyPlannerProps) {
       const days = data?.plan?.daily_plan;
       if (!data?.success || !Array.isArray(days) || !days.length) throw new Error('Invalid plan');
       if (signal.aborted) return;
+      setEditing(false);
       setPlan(data.plan);
       setGenerationSource(data.generation_source || 'cached');
       setAiErrors(data.ai_errors || null);
@@ -504,8 +514,8 @@ export function WeeklyPlanner({ theme: propTheme }: WeeklyPlannerProps) {
       if (data.generation_source === 'template') setToastMessage(t('planner.toast.aiBusyTemplate'));
     };
     try {
-      const response = await apiFetch(url, history ? { method: 'GET', signal } : {
-        method: 'POST', signal, body: JSON.stringify({ force_regenerate: forceRegenerate, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }),
+      const response = await apiFetch(url, history || !preferences ? { method: 'GET', signal } : {
+        method: 'POST', signal, body: JSON.stringify({ force_regenerate: forceRegenerate, timeZone: zone, preferences }),
       });
       if (signal.aborted) return;
       if (!response.ok) {
@@ -523,6 +533,14 @@ export function WeeklyPlanner({ theme: propTheme }: WeeklyPlannerProps) {
       if (type.includes('application/json')) {
         const data = await response.json();
         if (signal.aborted) return;
+        if (!history && !preferences && data.success) {
+          setSuggested(parseOptions(data.suggested) || suggestPlan());
+          if (!data.plan) {
+            setRegenerationsRemaining(data.regenerations_remaining ?? 2);
+            setEditing(true);
+            return;
+          }
+        }
         if (history && data.success && !data.plan) {
           setError('no_history');
           return;
@@ -558,10 +576,10 @@ export function WeeklyPlanner({ theme: propTheme }: WeeklyPlannerProps) {
     } catch {
       if (signal.aborted) return;
       if (forceRegenerate) {
-        setToastMessage(t('planner.toast.somethingWrong'));
+        setErrorMessage(t('planner.toast.somethingWrong'));
         return;
       }
-      if (!history) {
+      if (!history && preferences) {
         try {
           const cached = await apiFetch(url, { method: 'GET', signal });
           if (cached.ok) {
@@ -570,7 +588,10 @@ export function WeeklyPlanner({ theme: propTheme }: WeeklyPlannerProps) {
           }
         } catch { /* Show retry below. */ }
       }
-      if (!signal.aborted) setError('ai_unavailable');
+      if (!signal.aborted) {
+        if (preferences) setErrorMessage(t('planner.toast.somethingWrong'));
+        else setError('ai_unavailable');
+      }
     } finally {
       if (!signal.aborted) {
         setIsLoading(false);
@@ -580,7 +601,7 @@ export function WeeklyPlanner({ theme: propTheme }: WeeklyPlannerProps) {
   }, [currentWeekStart, locale]);
 
   const handleRegenerate = () => {
-    if (isCurrentWeek && !isRegenerating && regenerationsRemaining > 0) void loadPlan(true);
+    if (isCurrentWeek && !isRegenerating && regenerationsRemaining > 0) setEditing(true);
   };
 
   useEffect(() => {
@@ -596,6 +617,14 @@ export function WeeklyPlanner({ theme: propTheme }: WeeklyPlannerProps) {
   }, [toastMessage]);
 
   const currentDay = plan?.daily_plan[selectedDayIndex];
+
+  if (editing && isCurrentWeek && !isLoading) {
+    return <PlanSetup locale={locale} week={weekLabel} suggested={suggested}
+      initial={parseOptions(plan?.preferences) || suggested}
+      busy={isRegenerating} remaining={regenerationsRemaining} error={errorMessage}
+      previous={goPrevWeek} cancel={plan ? () => { setEditing(false); setErrorMessage(null); } : undefined}
+      submit={preferences => { if (!isRegenerating) void loadPlan(!!plan, preferences); }} />;
+  }
 
   // Loading state — show planner shell with skeleton content instead of full-screen spinner
   if (isLoading) {
@@ -912,7 +941,9 @@ export function WeeklyPlanner({ theme: propTheme }: WeeklyPlannerProps) {
                     </CardHeader>
                     <CardContent className="pb-3 px-3">
                       <div className={cn("flex gap-4 text-xs mb-3", styles.textMuted)}>
-                        <span>🔥 {currentDay.workout.estimated_calories_burned} {t('planner.workoutTab.cal')}</span>
+                        {currentDay.workout.cardio_minutes != null
+                          ? <span>{locale === 'ar' ? 'كارديو' : 'Cardio'} · {currentDay.workout.cardio_minutes} {t('planner.workoutTab.min')}</span>
+                          : <span>🔥 {currentDay.workout.estimated_calories_burned} {t('planner.workoutTab.cal')}</span>}
                         <span>⚡ {currentDay.workout.intensity}</span>
                       </div>
                       
@@ -1054,7 +1085,7 @@ export function WeeklyPlanner({ theme: propTheme }: WeeklyPlannerProps) {
                             <div className="space-y-1">
                               {meal.foods.map((food, fi) => {
                                 const foodName = typeof food === 'string' ? food : food.name;
-                                const foodCal = typeof food === 'object' ? food.calories : undefined;
+                                const foodCal = typeof food === 'object' ? food.calories || undefined : undefined;
                                 const foodP = typeof food === 'object' ? food.protein : undefined;
                                 const foodC = typeof food === 'object' ? food.carbs : undefined;
                                 const foodF = typeof food === 'object' ? food.fat : undefined;
