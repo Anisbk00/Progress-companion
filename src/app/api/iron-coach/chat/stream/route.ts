@@ -1,3 +1,5 @@
+import { allowCoachTopic } from '@/lib/iron-coach/topic-server'
+import { coachScope, redirectStream, topicRedirect } from '@/lib/iron-coach/topic'
 import { buildHybridCoachSystemPrompt } from '@/lib/iron-coach/hybrid/prompt-template'
 import { allowCoachRequest } from '@/lib/ai/coach-limit'
 import { NextRequest } from 'next/server'
@@ -133,6 +135,15 @@ export async function POST(request: NextRequest) {
     if (!allowCoachRequest(user.id)) {
       return Response.json({ error: 'Daily chat limit reached' }, { status: 429 })
     }
+    const allowed = await allowCoachTopic(message, request.signal, async () => {
+      if (!aiConversationId || typeof aiConversationId !== 'string') return
+      const { data } = await sb.from('ai_messages').select('content')
+        .eq('user_id', user.id).eq('conversation_id', aiConversationId).eq('role', 'user')
+        .order('created_at', { ascending: false }).limit(1)
+      return typeof data?.[0]?.content === 'string' ? data[0].content : undefined
+    })
+    if (!allowed) return redirectStream(topicRedirect(locale), 'ndjson')
+
     const currentSessionId = await ensureSession(supabase, user.id, sessionId, message)
     let currentAIConversationId: string | null = null
 
@@ -210,7 +221,7 @@ export async function POST(request: NextRequest) {
           }))
 
           finalText = await streamCloudPrompt({
-            prompt,
+            prompt: { ...prompt, system: coachScope + '\n' + prompt.system },
             userId: user.id,
             signal: request.signal,
             locale,

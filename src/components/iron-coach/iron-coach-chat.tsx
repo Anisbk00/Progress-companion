@@ -24,6 +24,7 @@ import { sanitizeAIContent } from '@/lib/security-utils';
 import { apiFetch, getApiUrl } from '@/lib/mobile-api';
 import { useLocale } from '@/lib/i18n/locale-context';
 import { useCurrentTheme } from '@/hooks/use-current-theme';
+import { classificationRules, coachScope, inCoachScope, topicRedirect } from '@/lib/iron-coach/topic';
 import { routeIronCoachRequest } from '@/lib/iron-coach/hybrid/router';
 import type { IronCoachModelSource } from '@/lib/iron-coach/hybrid/types';
 import { readCoachStream } from '@/lib/iron-coach/read-stream';
@@ -1098,8 +1099,20 @@ function AccountCoach({ className, hideFab }: IronCoachProps) {
       });
 
       if (decision.source === 'local_model') {
+        const allowed = await inCoachScope(text, async input => {
+          const check = await IronCoachNative.infer({
+            prompt: classificationRules + '\n' + input + '\nLabel:',
+            maxTokens: 12, temperature: 0, requestId: 'topic-' + Date.now(),
+          });
+          return check.text;
+        }, async () => [...messages].reverse().find(m => m.role === 'user')?.content);
+        controller.signal.throwIfAborted();
+        if (!allowed) {
+          updateAssistantMessage(assistantId, topicRedirect(locale));
+          return;
+        }
         const inference = await IronCoachNative.infer({
-          prompt: `User: ${text}\nRespond as Iron Coach - a warm, supportive, and knowledgeable fitness friend who genuinely cares about the user's success.`,
+          prompt: coachScope + '\nUser: ' + text + '\nIron Coach:',
           maxTokens: 500,
           temperature: 0.4,
           requestId: `local-${Date.now()}`,
@@ -1196,7 +1209,7 @@ function AccountCoach({ className, hideFab }: IronCoachProps) {
       activeRequest.current = null;
       setIsLoading(false);
     }
-  }, [isClearing, historyLoaded, sessionId, aiConversationId, localModelReady, localModelSupported, updateAssistantMessage, locale]);
+  }, [messages, isClearing, historyLoaded, sessionId, aiConversationId, localModelReady, localModelSupported, updateAssistantMessage, locale]);
 
   const handleSubmit = useCallback((e: React.FormEvent) => {
     e.preventDefault();

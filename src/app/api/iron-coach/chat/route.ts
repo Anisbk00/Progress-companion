@@ -1,3 +1,5 @@
+import { allowCoachTopic } from '@/lib/iron-coach/topic-server'
+import { redirectStream, topicRedirect } from '@/lib/iron-coach/topic'
 /**
  * Iron Coach Chat API — Comprehensive Implementation
  * 
@@ -169,6 +171,12 @@ export async function POST(request: NextRequest) {
       .single();
 
     const finalLocale = (settings?.preferred_language || settings?.language || userLocale) as SupportedLocale;
+
+    if (!await allowCoachTopic(sanitizedMessage, request.signal)) {
+      const reply = topicRedirect(finalLocale);
+      if (stream) return redirectStream(reply, 'sse');
+      return NextResponse.json({ reply, message: reply, locale: finalLocale, sessionId });
+    }
 
     // ─── Streaming Response ───────────────────────────────────────
     if (stream) {

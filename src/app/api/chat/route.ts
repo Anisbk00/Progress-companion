@@ -1,3 +1,5 @@
+import { allowCoachTopic } from '@/lib/iron-coach/topic-server'
+import { topicRedirect } from '@/lib/iron-coach/topic'
 import { NextRequest, NextResponse } from "next/server";
 import { generateIronCoachResponse } from "@/lib/ai/comprehensive-ai-service";
 import { getSupabaseUser } from "@/lib/supabase/supabase-data";
@@ -162,6 +164,11 @@ export async function POST(request: NextRequest) {
     }
 
     const sanitizedMessage = sanitizationResult.sanitized;
+
+    if (!await allowCoachTopic(sanitizedMessage, request.signal)) {
+      const reply = topicRedirect(validatedData.locale);
+      return NextResponse.json({ success: true, reply, message: reply });
+    }
 
     // Use the AI-powered Iron Coach via Groq
     // SECURITY: User ID comes from auth, message is sanitized — structured context injection
